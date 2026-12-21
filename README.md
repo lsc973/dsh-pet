@@ -23,6 +23,8 @@
 
 两个部分共用一条约定好的**本机文件协议**（JSON 文件放在 `%LOCALAPPDATA%\dsh-desktop-pet\`），因此可以各自独立开发和调试。
 
+![五套内置主题与外观面板](dsh-desktop-pet/docs/screenshots/showcase.png)
+
 ## 它能做什么
 
 - **对话进行中**：小栗子左右晃动、头顶冒出灯泡，徽标显示 `•`，卡片显示「正在思考 / 正在处理 `<工具名>`」。
@@ -30,6 +32,9 @@
 - **出错了**：徽标变 `!`，卡片显示错误状态。
 - **桌宠里打字发消息**：点气泡里的输入框，回车后消息进入 DSH 当前打开的对话，效果和你自己在 DSH 输入框里按回车一样。
 - **不干扰桌面**：无边框、透明、始终置顶、可拖到任意位置并记住位置；托盘图标一键隐藏/显示，右键回到右下角。
+- **外观可自定义**：5 套内置主题（小栗子 / 樱花小猫 / 午夜霓虹 / 苔藓森林 / 像素点阵）、深浅色、
+  **逐帧精灵图动画**（每个状态一组帧，帧率和循环方式都能调）；还能把自己的主题包和皮肤放进文件夹加载。
+  详见 [自定义外观](dsh-desktop-pet/docs/APPEARANCE.md)。
 
 ## 架构
 
@@ -53,6 +58,16 @@
 1. 宿主半边 `index.js` 在 `127.0.0.1` 上启动一个随机端口的 HTTP 服务，并通过 `webServer.register` 暴露同源 `/plugins/dsh-pet-bridge/runtime` 告诉页面端当前端口。
 2. 页面端 `lib/client.js` 每 2 秒 `POST /heartbeat`，宿主把状态写到 `dsh-pet-state.json`（`status: busy|idle`、`connected`、`sessionId`、`updatedAt`），同时写 `dsh-pet-page.json`。
 3. 桌宠主进程读取这些文件更新界面。同时 `session-watcher.js` 也会直接尾随 `%USERPROFILE%\.dsh\sessions\...\session.v4.jsonl.zstd`，**即使页面插件没加载**也能从日志推导思考/完成状态。
+
+**外观（主题 → 逐帧动画）**
+
+1. `renderer/sprite-skins.js` 是内置主题表：每套主题给出浅色/深色两份配色、卡片外壳参数，以及一张精灵图
+   （`assets/builtin/<主题>/cat-sheet.png`，4 列 3 行 = 12 帧）。
+2. `renderer/theme-engine.js` 把「主题 + 用户主题包 + 用户动画皮肤」归一化成一份外观数据，颜色/数值都会先清洗再写进 CSS 变量。
+3. `renderer/sprites.js` 按状态（待机 / 思考 / 回复 / 处理 / 完成 / 出错）逐帧播放精灵图；图片经应用自带的
+   `pet-sprite://` 协议读取，页面仍保持严格 CSP。
+4. 用户包放在 `%APPDATA%\dsh-desktop-pet\themes\<名字>\theme.json` 与 `%APPDATA%\dsh-desktop-pet\skins\<名字>\skin.json`，
+   面板里点「重新扫描」即可看到；[`dsh-desktop-pet/skins-example/`](dsh-desktop-pet/skins-example) 是可复制的模板。
 
 **消息（桌宠 → DSH 当前对话）**
 

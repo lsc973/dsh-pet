@@ -1,0 +1,32 @@
+{
+  "id": "meadow",
+  "name": "草地野餐",
+  "description": "示例主题包：只改配色和卡片圆角，形象仍用小栗子矢量图",
+  "palette": {
+    "ink": "#3a3a22",
+    "soft": "#7a7a55",
+    "card": "#fffdf0",
+    "line": "#e6dfb8",
+    "accent": "#6b8e23",
+    "ok": "#3f8a5a",
+    "bad": "#c0604f",
+    "onAccent": "#fffdf0",
+    "badgeBg": "#fffdf0"
+  },
+  "dark": {
+    "ink": "#f3f0dc",
+    "soft": "#bdb898",
+    "card": "#2a2a20",
+    "line": "#474634",
+    "accent": "#b5d36a",
+    "ok": "#8fd6bd",
+    "bad": "#f0a08c",
+    "onAccent": "#2a2a20",
+    "badgeBg": "#2a2a20"
+  },
+  "chrome": {
+    "radius": 22,
+    "titleSize": 13,
+    "bubbleShadow": "0 8px 20px rgba(90,100,40,.3)"
+  }
+}

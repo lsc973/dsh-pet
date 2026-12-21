@@ -1,0 +1,18 @@
+{
+  "id": "example-cat",
+  "name": "示例小猫",
+  "description": "4×3 精灵图：待机 / 思考 / 回复 / 处理 / 完成 / 出错。复制整个文件夹到 %APPDATA%\\dsh-desktop-pet\\skins\\ 即可在「主题与动画」里看到它。",
+  "sprite": {
+    "sheets": {
+      "cat": { "src": "cat-sheet.png", "columns": 4, "rows": 3 }
+    },
+    "states": {
+      "idle": { "sheet": "cat", "frames": [0, 1], "fps": 2.4, "loop": true },
+      "thinking": { "sheet": "cat", "frames": [2, 3], "fps": 3.6, "loop": true },
+      "responding": { "sheet": "cat", "frames": [4, 5], "fps": 6.5, "loop": true },
+      "working": { "sheet": "cat", "frames": [6, 7], "fps": 7.5, "loop": true },
+      "success": { "sheet": "cat", "frames": [8, 9, 10], "fps": 8, "loop": false },
+      "error": { "sheet": "cat", "frames": [11], "fps": 1, "loop": false }
+    }
+  }
+}

@@ -5,6 +5,12 @@
 
 它不修改 DSH 的安装包；页面侧的 `dsh-pet-bridge` 插件负责把桌宠里输入的消息送进当前对话。
 
+外观可以完全自定义：**5 套内置主题**（小栗子 / 樱花小猫 / 午夜霓虹 / 苔藓森林 / 像素点阵）、
+**逐帧精灵图动画**（每个状态一组帧，帧率与循环方式都可以调）、深/浅色、卡片圆角与字体；
+还能把自己的主题包和精灵图皮肤放进文件夹直接加载。
+
+![五套内置主题与外观面板](assets/showcase.png)
+
 ## 快速开始
 
 ```powershell
@@ -25,11 +31,39 @@ node start.cjs     # 启动小栗子
 | 对话完成 | 小栗子跳一下 + 徽标变 `✓`，自动弹出卡片显示最近回复 |
 | 出错了 | 徽标变 `!`，卡片显示错误状态 |
 | 卡片里输入一句话 | 通过 `dsh-pet-bridge` 提交到 DSH 当前打开的对话 |
+| 卡片上的 🎨 | 打开「主题与动画」面板：换主题、换动画皮肤、切深/浅色、试播每个状态 |
 | 右键小栗子 | 回到屏幕右下角 |
 | 托盘图标单击 | 隐藏 / 显示 |
-| 托盘菜单 | 显示、回到右下角、退出 |
+| 托盘菜单 | 显示、回到右下角、主题与动画（含试播各状态）、打开外观文件夹、测试提醒、退出 |
 
 卡片上的「打开 DSH」会把 DeepSeek Harness 主窗口调到前台；「知道了」收起卡片。
+
+## 自定义外观（主题 · 逐帧动画）
+
+三种改法，从简单到彻底：
+
+1. **换内置主题**：卡片 🎨 →「主题」里点一下即可，立即生效并记住；「明暗」可选跟随系统 / 浅色 / 深色。
+2. **写一个主题包**（只改配色、圆角、字体、阴影）：在
+   `%APPDATA%\dsh-desktop-pet\themes\<名字>\theme.json` 写一份 JSON，回到面板点「重新扫描」。
+3. **做一套精灵图皮肤**（每一帧都能自己画）：在 `%APPDATA%\dsh-desktop-pet\skins\<名字>\`
+   放 `skin.json` + 图片，把每个状态的帧、帧率、是否循环写进去。
+
+仓库里的 [`skins-example/`](skins-example/) 就是现成模板：
+
+| 路径 | 内容 |
+|---|---|
+| `skins-example/example-cat/` | 一套 4×3 精灵图皮肤（12 帧，六个状态），复制到 `skins\` 就能用 |
+| `skins-example/themes-example/meadow/` | 一个只改配色与圆角的主题包，复制到 `themes\` |
+
+精灵图约定：一张图按 `columns × rows` 切成格子，帧号按**从左到右、从上到下**从 0 开始数。
+每个状态可以引用不同的图、任意帧、任意帧率（0.1–60 fps），`"loop": false` 表示停在最后一帧
+（适合「完成」「出错」这类姿势）。完整字段、尺寸建议与调试方法见
+[docs/APPEARANCE.md](docs/APPEARANCE.md)。
+
+![示例皮肤的六个状态](assets/example-states.png)
+
+脚本也可以帮你生成精灵图：`python scripts/make_sprite_sheets.py` 会重画 4 套内置主题的小猫图，
+并刷新 `skins-example/example-cat/cat-sheet.png`。
 
 ## 它如何感知 DSH 的对话
 
@@ -57,20 +91,19 @@ DSH 每产生一个事件就向会话日志追加一个 zstd 帧：
 
 ## 从桌宠给 DSH 发消息（页面桥接）
 
-`../dsh-pet-plugin/`（包名 `dsh-pet-bridge`，当前版本 `1.0.1`，安装方式见仓库根目录 README）
-提供页面侧桥接：
+`dsh-pet-plugin/`（包名 `dsh-pet-bridge`，已打包为 `dsh-pet-bridge-1.0.1.tgz` 并装进
+`~/.dsh/profiles/desktop`，同时登记在 `dsh.profile.bundles`）提供页面侧桥接：
 
-- 页面里的 `lib/client.js` 每 2 秒 `POST /heartbeat` 到宿主在 `127.0.0.1` 随机端口上的 HTTP 服务，由宿主写出心跳
-  `%LOCALAPPDATA%\dsh-desktop-pet\dsh-pet-page.json` 并镜像 `dsh-pet-state.json`（桥接在线、当前会话、是否在跑回合）；
+- 页面里的 `lib/client.js` 每 2 秒刷新一次心跳 `%LOCALAPPDATA%\dsh-desktop-pet\dsh-pet-page.json`
+  （桥接在线、当前会话、是否在跑回合）；
 - 在桌宠卡片里输入消息后，主进程写入 `dsh-pet-handoff.json`（带一次性 token 与会话 id），
-  页面桥接取走后调用 `conversation.input.for(...).setDraft(text)`，60ms 后 `submit(undefined, 'click')`
+  页面桥接读取后调用 `conversation.input.for(...).setDraft(text)`，60ms 后 `submit(undefined, 'click')`
   把内容提交到**当前打开的对话**，再写回 `dsh-pet-handoff-result.json`；
 - 若打开卡片后对话被切换过，token/会话不匹配，页面桥接会回报 `session-switched` 而不会发错对话；
 - 若 DSH 窗口没开或桥接不在线，桌宠 12 秒后提示超时并在 `dsh-pet-message.log` 留痕。
 
-上报与回执见仓库根目录 README 的「本机文件协议速查」。
-
-**注意**：插件在安装/改版后需要「完全重启 DSH」（退出到托盘图标右键退出再打开）才会在页面里生效。
+**注意**：插件在安装/改版后需要「完全重启 DSH」（退出到托盘图标右键退出再打开）才会在页面里物化；
+当前正在进行的这个 DSH 会话启动于插件安装之前，所以页面桥接尚未加载。
 
 ## 项目结构
 
@@ -82,9 +115,27 @@ dsh-desktop-pet/
 ├─ session-watcher.js   读取并解读 DSH 会话日志
 ├─ renderer/
 │  ├─ index.html
-│  └─ app.js            无框架渲染：小栗子表情、气泡卡片、状态动画
-└─ assets/tray.png      托盘图标
+│  ├─ app.js            无框架渲染：表情、气泡卡片、外观面板
+│  ├─ sprite-skins.js   内置主题表（配色 + 精灵图动画）
+│  ├─ theme-engine.js   主题归一化 / CSS 变量 / 拾色器数据
+│  └─ sprites.js        逐帧精灵图播放器
+├─ assets/
+│  ├─ builtin/          内置主题的精灵图（cat-sheet.png × 4）
+│  ├─ showcase.png      五套主题的效果图
+│  └─ tray.png          托盘图标
+└─ skins-example/       可直接复制的主题包与动画皮肤模板
 ```
+
+## 测试与预览
+
+```powershell
+node scripts/smoke-appearance.cjs                 # 主题/动画模型的断言（12 项，不需要 Electron）
+node scripts/preview.cjs                          # 起一个隔离实例，把每套主题的每个状态截图出来
+node scripts/preview-states.cjs --themes all --mode dark
+```
+
+`preview*.cjs` 会把应用复制到 `%TEMP%\dsh-pet-preview`、用独立的 user-data 目录启动，**不会改动**
+你正在用的桌宠设置；在这种预览实例里发消息也会被拒绝，不会真的送到 DSH。
 
 ## 为什么用 `start.cjs` 启动
 

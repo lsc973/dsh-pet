@@ -3,29 +3,44 @@
  *
  * No React, no bundler: the window is a small always-on-top surface, so the lightest possible
  * DOM updates keep dragging and animations smooth while the user works.
+ *
+ * Appearance is data driven (see sprite-skins.js / theme-engine.js / sprites.js): a theme sets the
+ * palette + card chrome through CSS custom properties, and a skin supplies per-state frame
+ * animations. Without a sprite skin the built-in vector chestnut keeps animating through CSS.
  */
+import { PRESETS, STATES } from './sprite-skins.js'
+import { buildAppearance, applyPalette, applyChrome, listThemes, listSkins } from './theme-engine.js'
+import { SpritePlayer } from './sprites.js'
+
 const STYLE = `
-:root { color-scheme: light dark; }
+:root {
+  --ink: #4a3026; --soft: #88675b; --card: #fffcf7; --line: #eadfd4; --accent: #b8683d;
+  --ok: #397965; --bad: #b85f48; --badge-bg: #fffcf7;
+  --bubble-shadow: 0 10px 26px rgba(64,42,35,.22);
+  --stage-shadow: 0 6px 10px rgba(64,42,35,.22);
+  --radius: 14px; --title-size: 12px; --base-size: 12px;
+  --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  color-scheme: light dark;
+}
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 body {
-  --ink: #4a3026; --soft: #88675b; --card: #fffcf7; --line: #eadfd4; --accent: #b8683d;
-  --ok: #397965; --bad: #b85f48;
-  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
-  font-size: 12px; line-height: 1.45; color: var(--ink); user-select: none;
+  font-family: var(--font);
+  font-size: var(--base-size); line-height: 1.45; color: var(--ink); user-select: none;
 }
-body.dark { --ink: #f3e6dc; --soft: #bba69c; --card: #2e2725; --line: #4e403b; --accent: #e8a67a; --ok: #8fd6bd; --bad: #f0a08c; }
+body.dark { color-scheme: dark; }
 #stage { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 4px 4px 0; }
 
-/* ── the chestnut ── */
+/* ── the pet ── */
 .pet {
   position: relative; width: 128px; height: 128px; flex: none; margin: 0 auto;
-  cursor: grab; filter: drop-shadow(0 6px 10px rgba(64, 42, 35, .22));
+  cursor: grab; filter: drop-shadow(var(--stage-shadow));
   transition: transform .18s ease;
 }
 .pet:active { cursor: grabbing; }
 .pet:hover { transform: translateY(-2px); }
-.pet svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.pet .art, .pet .sprite { width: 100%; height: 100%; display: block; overflow: visible; }
+.pet .sprite { object-fit: contain; }
 .pet .lo-body { transform-origin: 80px 141px; animation: breathe 4.4s ease-in-out infinite; }
 .pet .lo-shadow { transform-origin: 80px 146px; animation: shadow 4.4s ease-in-out infinite; }
 .pet.busy .lo-body { animation: busy .9s ease-in-out infinite alternate; }
@@ -40,7 +55,7 @@ body.dark { --ink: #f3e6dc; --soft: #bba69c; --card: #2e2725; --line: #4e403b; -
 
 .badge {
   position: absolute; top: 16px; right: 4px; min-width: 21px; height: 21px; padding: 0 5px;
-  border-radius: 11px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 11px; background: var(--badge-bg); border: 1px solid var(--line);
   display: grid; place-items: center; font-size: 11px; font-weight: 800; color: var(--accent);
   box-shadow: 0 2px 6px rgba(64,42,35,.18);
 }
@@ -53,8 +68,8 @@ body.dark { --ink: #f3e6dc; --soft: #bba69c; --card: #2e2725; --line: #4e403b; -
 /* ── speech card ── */
 .card {
   position: relative; width: 100%; flex: none; margin: 4px 0 0;
-  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
-  padding: 8px 10px 9px; box-shadow: 0 10px 26px rgba(64,42,35,.22);
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 8px 10px 9px; box-shadow: var(--bubble-shadow);
   animation: pop .16s ease-out;
 }
 .card::before {
@@ -73,13 +88,12 @@ body.dark { --ink: #f3e6dc; --soft: #bba69c; --card: #2e2725; --line: #4e403b; -
 .card .state { font-size: 11px; font-weight: 700; letter-spacing: .02em; color: var(--accent); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .state[data-status="success"] { color: var(--ok); }
 .card .state[data-status="error"] { color: var(--bad); }
-.card .dot.success + .state, .card .dot.error + .state { color: inherit; }
 .card .mini {
   flex: none; width: 22px; height: 22px; padding: 0; border-radius: 7px; border: 1px solid var(--line);
   background: transparent; color: var(--soft); font-size: 13px; line-height: 1; cursor: pointer; display: grid; place-items: center;
 }
 .card .mini:hover { border-color: var(--accent); color: var(--accent); }
-.card .title { font-size: 12px; font-weight: 650; margin: 1px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card .title { font-size: var(--title-size); font-weight: 650; margin: 1px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .text {
   font-size: 11.5px; color: var(--soft); margin: 0 0 7px; max-height: 60px; overflow: hidden;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
@@ -113,7 +127,36 @@ body.dark { --ink: #f3e6dc; --soft: #bba69c; --card: #2e2725; --line: #4e403b; -
 .card .notice:empty { display: none; }
 .card .notice.ok { color: var(--ok); }
 
-.hint { display: none; }
+/* ── appearance panel (replaces the card body while it is open) ── */
+.appearance { display: none; }
+.appearance[data-open="1"] { display: block; }
+.appearance .group { margin: 2px 0 6px; }
+.appearance .label { font-size: 10.5px; font-weight: 700; color: var(--accent); letter-spacing: .02em; margin-bottom: 3px; }
+.appearance .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.appearance .chip {
+  font: inherit; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: var(--ink); white-space: nowrap;
+}
+.appearance .chip:hover { border-color: var(--accent); color: var(--accent); }
+.appearance .chip[data-active="1"] { background: var(--accent); border-color: var(--accent); color: #fffaf3; font-weight: 600; }
+.appearance .row { display: flex; gap: 4px; margin-top: 2px; }
+.appearance .top-actions { display: flex; justify-content: space-between; margin-bottom: 6px; }
+.appearance .top-actions button {
+  width: 22px; height: 22px; padding: 0; border-radius: 7px; border: 1px solid var(--line);
+  background: transparent; color: var(--soft); font-size: 13px; line-height: 1; cursor: pointer;
+  display: grid; place-items: center;
+}
+.appearance .top-actions button:hover { border-color: var(--accent); color: var(--accent); }
+.appearance .row button {
+  flex: 1; font: inherit; font-size: 10.5px; padding: 3px 6px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: var(--ink); white-space: nowrap;
+}
+.appearance .row button:hover { border-color: var(--accent); color: var(--accent); }
+.appearance .hint { font-size: 10px; color: var(--soft); margin-top: 4px; line-height: 1.35; }
+.appearance .hint:empty { display: none; }
+.appearance .scroll { max-height: 152px; overflow-y: auto; padding-right: 2px; }
+.appearance .scroll::-webkit-scrollbar { width: 5px; }
+.appearance .scroll::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
 `
 
 const zh = {
@@ -121,10 +164,12 @@ const zh = {
   success: '已完成', error: '出了点问题',
   idleText: '有新任务时，我会在这里陪你。',
   openDsh: '打开 DSH', dismiss: '知道了', chat: '和小栗子说话',
-  doneTitle: '任务已完成',
   askPlaceholder: '跟我说点什么…', send: '发送',
-  sent: '已发送', sending: '发送中…',
+  sent: '已交给 DSH 当前对话，等它回复吧 ✓', sending: '发送中…',
+  appearance: '主题与动画', back: '返回',
 }
+
+const STATE_LABEL = { idle: '待机', thinking: '思考', responding: '回复', working: '处理', success: '完成', error: '出错' }
 
 const host = window.petHost
 
@@ -138,7 +183,10 @@ document.body.append(stage)
 
 const pet = document.createElement('div')
 pet.className = 'pet'
-pet.innerHTML = artMarkup()
+pet.innerHTML = `
+<svg class="art" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${artMarkup()}</svg>
+<img class="sprite" alt="" draggable="false" style="display:none">
+`
 stage.append(pet)
 
 const badge = document.createElement('span')
@@ -149,12 +197,23 @@ const card = document.createElement('div')
 card.className = 'card'
 card.hidden = true
 card.innerHTML = [
-  '<div class="top"><span class="dot"></span><span class="state"></span><button class="mini" data-act="chat" title="和小栗子说话">💬</button><button class="mini" data-act="fold" title="收起">–</button></div>',
+  '<div class="top"><span class="dot"></span><span class="state"></span><button class="mini" data-act="chat" title="和小栗子说话">💬</button><button class="mini" data-act="appearance" title="主题与动画">🎨</button><button class="mini" data-act="fold" title="收起">–</button></div>',
   '<div class="title"></div>',
   '<p class="text"></p>',
   '<div class="composer" hidden><input class="ask" type="text" maxlength="8000" autocomplete="off" spellcheck="false"><button class="send" data-act="send"></button></div>',
   '<div class="notice"></div>',
   '<div class="foot"><button class="primary" data-act="open"></button><button class="ghost" data-act="dismiss"></button></div>',
+  '<div class="appearance" data-open="0">',
+  '  <div class="top-actions"><button data-act="appearance-back" title="返回对话">←</button><button class="done" data-act="fold" title="收起">–</button></div>',
+  '  <div class="scroll">',
+  '    <div class="group"><div class="label">主题</div><div class="chips" data-list="themes"></div></div>',
+  '    <div class="group"><div class="label">动画皮肤</div><div class="chips" data-list="skins"></div></div>',
+  '    <div class="group"><div class="label">明暗</div><div class="chips" data-list="modes"></div></div>',
+  '    <div class="group"><div class="label">试播动画</div><div class="chips" data-list="preview"></div></div>',
+  '  </div>',
+  '  <div class="row"><button data-act="open-themes">主题文件夹</button><button data-act="open-skins">皮肤文件夹</button><button data-act="refresh">重新扫描</button></div>',
+  '  <div class="hint"></div>',
+  '</div>',
 ].join('')
 stage.append(card)
 
@@ -171,6 +230,12 @@ const openBtn = card.querySelector('[data-act="open"]')
 const dismissBtn = card.querySelector('[data-act="dismiss"]')
 const foldBtn = card.querySelector('[data-act="fold"]')
 const chatBtn = card.querySelector('[data-act="chat"]')
+const appearanceBtn = card.querySelector('[data-act="appearance"]')
+const appearanceEl = card.querySelector('.appearance')
+const appearanceHint = card.querySelector('.appearance .hint')
+const appearanceBackBtn = card.querySelector('[data-act="appearance-back"]')
+const artEl = pet.querySelector('.art')
+const spriteEl = pet.querySelector('.sprite')
 openBtn.textContent = zh.openDsh
 dismissBtn.textContent = zh.dismiss
 sendBtn.textContent = zh.send
@@ -179,7 +244,6 @@ askEl.placeholder = zh.askPlaceholder
 /** Chestnut character as plain SVG markup (same artwork as the page plugin). */
 function artMarkup() {
   return `
-<svg viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs><radialGradient id="lo-nut" cx="42%" cy="25%">
     <stop offset="0" stop-color="#df9a60"/><stop offset=".65" stop-color="#b8703e"/><stop offset="1" stop-color="#995835"/>
   </radialGradient></defs>
@@ -207,8 +271,117 @@ function artMarkup() {
     <g class="idea" style="display:none" fill="none" stroke="#f0b355" stroke-width="3.4" stroke-linecap="round">
       <path d="M80 24v6m-13-2 4 4m-13 6 4 2m32-12-4 4m13 6-4 2"/>
     </g>
-  </g>
-</svg>`
+  </g>`
+}
+
+/* ── appearance: data, sprite player, panel ─────────────────── */
+const sprite = new SpritePlayer(spriteEl)
+/** Latest scan of the user's theme/skin folders plus the active selection. */
+let scan = { themes: [], skins: [], problems: [], active: { theme: 'chestnut', skin: '', mode: 'auto' } }
+let appearance = buildAppearance({ themeId: 'chestnut', mode: 'auto', presets: PRESETS })
+/** A tray/test "preview this state" request, valid until the next real state arrives. */
+let previewState = ''
+let previewTimer = null
+
+function rebuildAppearance(options = {}) {
+  const active = scan.active || {}
+  appearance = buildAppearance({
+    themeId: options.themeId ?? active.theme ?? 'chestnut',
+    skinId: options.skinId ?? active.skin ?? '',
+    mode: options.mode ?? active.mode ?? 'auto',
+    themePacks: scan.themes,
+    skinPacks: scan.skins,
+    presets: PRESETS,
+  })
+  applyPalette(appearance.palette, appearance.isDark)
+  applyChrome(appearance.chrome)
+  sprite.configure(appearance.sheets, appearance.animations)
+  render()
+  renderAppearancePanel()
+}
+
+/** Which animation state the current pet status maps to. */
+function stateKey() {
+  const status = state.status || 'idle'
+  if (status === 'busy') {
+    const activity = state.activity || ''
+    if (activity === 'responding') return 'responding'
+    if (activity && !['thinking', 'responding'].includes(activity)) return 'working'
+    return 'thinking'
+  }
+  if (status === 'success') return 'success'
+  if (status === 'error') return 'error'
+  return 'idle'
+}
+
+/** Play the animation for the current (or previewed) state; falls back to the vector pet. */
+function paintPet() {
+  const key = previewState || stateKey()
+  const spriteHandled = appearance.hasSprite && sprite.play(key)
+  artEl.style.display = spriteHandled ? 'none' : ''
+  if (!spriteHandled) sprite.stop()
+  return spriteHandled
+}
+
+function renderAppearancePanel() {
+  const themes = listThemes(PRESETS, scan.themes)
+  const skins = listSkins(scan.skins)
+  const fill = (listName, items, activeId, act) => {
+    const box = card.querySelector(`[data-list="${listName}"]`)
+    box.textContent = ''
+    for (const item of items) {
+      const chip = document.createElement('button')
+      chip.className = 'chip'
+      chip.dataset.active = item.id === activeId ? '1' : ''
+      chip.dataset.act = act
+      chip.dataset.id = item.id
+      chip.textContent = item.name
+      chip.title = item.description || item.name
+      box.append(chip)
+    }
+  }
+  fill('themes', themes, scan.active?.theme || 'chestnut', 'pick-theme')
+  fill('skins', skins, scan.active?.skin || '', 'pick-skin')
+  fill('modes', [
+    { id: 'auto', name: '跟随系统' }, { id: 'light', name: '浅色' }, { id: 'dark', name: '深色' },
+  ], scan.active?.mode || 'auto', 'pick-mode')
+  fill('preview', [
+    { id: '', name: '跟随状态' },
+    ...STATES.map(key => ({ id: key, name: STATE_LABEL[key] || key })),
+  ], previewState, 'preview')
+  const spriteThemes = themes.filter(item => item.hasSprite).map(item => item.name)
+  const notes = []
+  if (appearance.hasSprite) notes.push(`正在用逐帧动画：${appearance.isDark ? '深色' : '浅色'}配色`)
+  else if (spriteThemes.length) notes.push(`可选逐帧动画主题：${spriteThemes.join('、')}`)
+  if (scan.problems.length) notes.push(`有 ${scan.problems.length} 个包无法读取：${scan.problems[0]}`)
+  notes.push('把自己的精灵图放进「皮肤文件夹」，或修改主题文件夹里的 theme.json 后点「重新扫描」。')
+  appearanceHint.textContent = notes.join(' ')
+  appearanceBackBtn.title = '返回对话'
+}
+
+async function loadAppearance(refresh = false) {
+  try {
+    const next = refresh ? await host?.refreshAppearance?.() : await host?.getAppearance?.()
+    if (next) scan = { ...scan, ...next }
+  } catch { /* preview/QA without a host keeps the built-in look */ }
+  rebuildAppearance()
+}
+
+function setCard(open) {
+  cardOpen = open
+  card.hidden = !open
+  if (!open) { composerOpen = false; setAppearanceOpen(false) }
+  host?.setClickThrough?.(false, { forward: !open }).catch?.(() => {})
+}
+
+function setAppearanceOpen(open) {
+  appearanceOpen = open && cardOpen
+  appearanceEl.dataset.open = appearanceOpen ? '1' : '0'
+  for (const el of [titleEl, textEl, noticeEl]) el.style.display = appearanceOpen ? 'none' : ''
+  if (appearanceOpen) {
+    noticeEl.textContent = ''
+    renderAppearancePanel()
+  }
 }
 
 /* ── state & rendering ──────────────────────────────────────── */
@@ -216,6 +389,7 @@ let state = { status: 'idle', title: '', text: '', activity: '', workspace: '' }
 let cardOpen = false
 let dismissed = false
 let composerOpen = false
+let appearanceOpen = false
 let sending = false
 
 function statusLabel(current) {
@@ -247,32 +421,36 @@ function render() {
   const face = pet.querySelector('.face')
   const sleeping = pet.querySelector('.sleeping')
   const idea = pet.querySelector('.idea')
+  const spriteHandled = paintPet()
   if (face && sleeping && idea) {
     face.style.display = status === 'idle' ? 'none' : ''
     sleeping.style.display = status === 'idle' ? '' : 'none'
     idea.style.display = status === 'busy' ? '' : 'none'
   }
+  if (spriteHandled) pet.classList.add('sprite-mode')
+  else pet.classList.remove('sprite-mode')
   // Composer only makes sense with an open card; the footer action buttons hide while it is open.
-  composerEl.hidden = !composerOpen
-  footEl.hidden = composerOpen
+  composerEl.hidden = !composerOpen || appearanceOpen
+  footEl.hidden = composerOpen || appearanceOpen
   sendBtn.disabled = sending
   sendBtn.textContent = sending ? zh.sending : zh.send
 }
 
-function setCard(open) {
-  cardOpen = open
-  card.hidden = !open
-  if (!open) composerOpen = false
-  host?.setClickThrough?.(false).catch?.(() => {})
-}
-
 function openComposer() {
   composerOpen = true
+  setAppearanceOpen(false)
   noticeEl.textContent = ''
   noticeEl.className = 'notice'
   setCard(true)
   render()
   setTimeout(() => { try { askEl.focus() } catch { /* ignore */ } }, 30)
+}
+
+function openAppearance() {
+  composerOpen = false
+  setCard(true)
+  setAppearanceOpen(true)
+  render()
 }
 
 /* ── drag: move the OS window itself ────────────────────────── */
@@ -315,19 +493,37 @@ pet.addEventListener('contextmenu', event => {
 })
 
 /* ── state updates pushed from the main process ─────────────── */
-host?.onState?.(next => {
+function applyState(next) {
   const wasBusy = state.status === 'busy'
-  const before = state
   state = next || state
   if (wasBusy && (state.status === 'success' || state.status === 'error') && !dismissed) {
     composerOpen = false
+    setAppearanceOpen(false)
     setCard(true)
   }
   if (state.status === 'busy') dismissed = false
+  // A real state change ends a manual animation preview.
+  if (previewState && (state.status === 'busy' || previewState === stateKey())) clearPreview()
   render()
-  // While a turn is running, refresh the open card's content if it is visible.
-  if (cardOpen && !composerOpen && wasBusy && state.status === 'busy') render()
-})
+  if (cardOpen && !composerOpen && !appearanceOpen && wasBusy && state.status === 'busy') render()
+}
+host?.onState?.(applyState)
+
+/**
+ * Debug hook for the screenshot driver (scripts/preview-states.cjs): push a synthetic state
+ * exactly the way the main process would, and read back what the pet is showing.
+ */
+window.__dshPetDebug = {
+  pushState: next => { applyState(next); return { state: { ...state }, preview: previewState } },
+  get: () => ({
+    state: { ...state },
+    appearance: { theme: appearance.themeId, skin: appearance.skinId, dark: appearance.isDark, hasSprite: appearance.hasSprite },
+    sprite: { visible: spriteEl.style.display !== 'none', position: spriteEl.style.backgroundPosition, sheet: spriteEl.src },
+  }),
+  openCard: () => { setCard(true); render() },
+  closeCard: () => { setCard(false); render() },
+  openAppearance: () => { openAppearance() },
+}
 
 host?.onCelebrate?.(() => {
   dismissed = false
@@ -335,12 +531,56 @@ host?.onCelebrate?.(() => {
 })
 
 host?.onOpenChat?.(() => { openComposer() })
+host?.onOpenAppearance?.(() => { openAppearance() })
+host?.onAppearance?.(async () => { await loadAppearance() })
+host?.onPreviewState?.(kind => {
+  previewState = STATES.includes(kind) ? kind : ''
+  if (previewTimer) clearTimeout(previewTimer)
+  // A preview lasts a few seconds, then the pet returns to following the real state.
+  previewTimer = setTimeout(() => { previewState = ''; render(); renderAppearancePanel() }, 6000)
+  render()
+  renderAppearancePanel()
+  if (previewState) { setCard(true); render() }
+})
 
 /* ── card controls ──────────────────────────────────────────── */
 openBtn.addEventListener('click', () => { host?.openDsh?.(); setCard(false) })
 dismissBtn.addEventListener('click', () => { dismissed = true; setCard(false); render() })
 foldBtn.addEventListener('click', () => { setCard(false); render() })
 chatBtn.addEventListener('click', () => { openComposer() })
+appearanceBtn.addEventListener('click', () => { appearanceOpen ? (setAppearanceOpen(false), render()) : openAppearance() })
+
+card.addEventListener('click', event => {
+  const target = event.target.closest('[data-act]')
+  if (!target) return
+  const act = target.dataset.act
+  const id = target.dataset.id ?? ''
+  if (act === 'pick-theme' || act === 'pick-skin' || act === 'pick-mode') {
+    const key = act === 'pick-theme' ? 'theme' : act === 'pick-skin' ? 'skin' : 'mode'
+    scan.active = { ...(scan.active || {}), [key]: id }
+    rebuildAppearance()
+    host?.selectAppearance?.({ [key]: id })?.catch?.(() => {})
+    return
+  }
+  if (act === 'preview') {
+    previewState = id
+    if (previewTimer) clearTimeout(previewTimer)
+    if (previewState) previewTimer = setTimeout(() => { previewState = ''; render(); renderAppearancePanel() }, 6000)
+    render()
+    renderAppearancePanel()
+    return
+  }
+  if (act === 'open-themes') { host?.openAppearanceFolder?.('themes'); return }
+  if (act === 'open-skins') { host?.openAppearanceFolder?.('skins'); return }
+  if (act === 'refresh') { void loadAppearance(true); return }
+})
+
+appearanceBackBtn.addEventListener('click', () => { setAppearanceOpen(false); render() })
+
+function clearPreview() {
+  previewState = ''
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = null }
+}
 
 async function doSend() {
   if (sending) return
@@ -355,7 +595,7 @@ async function doSend() {
   sending = false
   if (result && result.ok) {
     askEl.value = ''
-    noticeEl.textContent = '已交给 DSH 当前对话，等它回复吧 ✓'
+    noticeEl.textContent = zh.sent
     noticeEl.className = 'notice ok'
     render()
   } else {
@@ -372,6 +612,12 @@ askEl.addEventListener('keydown', event => {
   event.stopPropagation()
 })
 
+// OS light/dark flips re-resolve the palette while the appearance is in "auto" mode.
+try {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => rebuildAppearance())
+} catch { /* older Chromium without addEventListener on MediaQueryList */ }
+
 /* Start collapsed: the bare pet shows status through its face and badge. */
 setCard(false)
 render()
+void loadAppearance()

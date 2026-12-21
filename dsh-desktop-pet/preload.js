@@ -1,34 +1,45 @@
 /** Bridge between the sandboxed pet UI and the main process. */
 const { contextBridge, ipcRenderer } = require('electron')
 
+/** Subscribe to one main→renderer event; returns an unsubscribe function. */
+function listen(channel, listener) {
+  const handler = (_event, ...args) => listener(...args)
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.off(channel, handler)
+}
+
 contextBridge.exposeInMainWorld('petHost', {
   /** Move the window by a pointer delta. */
   drag: delta => ipcRenderer.invoke('pet:drag', delta),
   dragEnd: () => ipcRenderer.invoke('pet:dragEnd'),
   resetPosition: () => ipcRenderer.invoke('pet:resetPosition'),
   /** While a card is open the window must accept clicks; a bare pet can stay click-through. */
-  setClickThrough: through => ipcRenderer.invoke('pet:setClickThrough', through),
+  setClickThrough: (through, options) => ipcRenderer.invoke('pet:setClickThrough', through, options),
   quit: () => ipcRenderer.invoke('pet:quit'),
   openDsh: () => ipcRenderer.invoke('pet:openDsh'),
   /** Subscribe to session state pushed from the watcher / page bridge. */
-  onState: listener => {
-    const handler = (_event, state) => listener(state)
-    ipcRenderer.on('pet:state', handler)
-    return () => ipcRenderer.off('pet:state', handler)
-  },
+  onState: listener => listen('pet:state', listener),
   /** Send a message typed on the pet to the current DSH conversation. Resolves {ok, message?}. */
   sendMessage: text => ipcRenderer.invoke('pet:sendMessage', text),
   /** A finished task wants a little celebration / error nudge. */
-  onCelebrate: listener => {
-    const handler = (_event, info) => listener(info)
-    ipcRenderer.on('pet:celebrate', handler)
-    return () => ipcRenderer.off('pet:celebrate', handler)
-  },
+  onCelebrate: listener => listen('pet:celebrate', listener),
   /** Tray asked to open the chat composer. */
-  onOpenChat: listener => {
-    const handler = () => listener()
-    ipcRenderer.on('pet:open-chat', handler)
-    return () => ipcRenderer.off('pet:open-chat', handler)
-  },
+  onOpenChat: listener => listen('pet:open-chat', listener),
   testNotify: () => ipcRenderer.invoke('pet:testNotify'),
+
+  /* ── appearance: themes, sprite-sheet animations, light/dark ── */
+  /** All found appearance packs + the active selection. */
+  getAppearance: () => ipcRenderer.invoke('pet:appearance:get'),
+  /** Re-scan the theme and skin folders (call after dropping in a new pack). */
+  refreshAppearance: () => ipcRenderer.invoke('pet:appearance:refresh'),
+  /** Persist a selection: { theme?, skin?, mode?: 'auto'|'light'|'dark' }. */
+  selectAppearance: patch => ipcRenderer.invoke('pet:appearance:select', patch),
+  /** Open the themes ('themes') or sprite skins ('skins') folder in Explorer. */
+  openAppearanceFolder: which => ipcRenderer.invoke('pet:appearance:openFolder', which),
+  /** Selection changed (from this window or elsewhere). */
+  onAppearance: listener => listen('pet:appearance-changed', listener),
+  /** Tray asked for the theme picker. */
+  onOpenAppearance: listener => listen('pet:open-appearance', listener),
+  /** Tray asked to preview one animation state ('idle' | 'thinking' | ...). */
+  onPreviewState: listener => listen('pet:preview-state', listener),
 })

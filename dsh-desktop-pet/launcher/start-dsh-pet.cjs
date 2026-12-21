@@ -53,22 +53,28 @@ function syncFromSource() {
         log('synced ' + file)
       }
     }
-    // The renderer (pet face, card, composer) changes just as often: mirror it recursively.
-    const rendererFrom = path.join(PET_SOURCE, 'renderer')
-    const rendererTo = path.join(PET_DIR, 'renderer')
-    if (fs.existsSync(rendererFrom)) {
-      fs.mkdirSync(rendererTo, { recursive: true })
-      for (const name of fs.readdirSync(rendererFrom)) {
-        const from = path.join(rendererFrom, name)
-        const to = path.join(rendererTo, name)
-        if (!fs.statSync(from).isFile()) continue
-        let dst
-        try { dst = fs.statSync(to) } catch { dst = undefined }
-        if (!dst || fs.statSync(from).mtimeMs > dst.mtimeMs || fs.statSync(from).size !== dst.size) {
-          fs.copyFileSync(from, to)
-          log('synced renderer\\' + name)
+    // The renderer (face, card, composer, theme engine) and the appearance assets change just as
+    // often, so mirror them recursively (nested directories included).
+    for (const dir of ['renderer', 'assets']) {
+      const from = path.join(PET_SOURCE, dir)
+      const to = path.join(PET_DIR, dir)
+      if (!fs.existsSync(from)) continue
+      const walk = (rel) => {
+        fs.mkdirSync(path.join(to, rel), { recursive: true })
+        for (const entry of fs.readdirSync(path.join(from, rel), { withFileTypes: true })) {
+          const sub = path.join(rel, entry.name)
+          if (entry.isDirectory()) { walk(sub); continue }
+          if (!entry.isFile()) continue
+          const src = path.join(from, sub), dstPath = path.join(to, sub)
+          let dst
+          try { dst = fs.statSync(dstPath) } catch { dst = undefined }
+          if (!dst || fs.statSync(src).mtimeMs > dst.mtimeMs || fs.statSync(src).size !== dst.size) {
+            fs.copyFileSync(src, dstPath)
+            log('synced ' + dir + '\\' + sub)
+          }
         }
       }
+      walk('')
     }
   } catch (error) { log('sync failed: ' + String(error && error.message)) }
 }

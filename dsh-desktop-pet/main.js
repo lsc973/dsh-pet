@@ -12,8 +12,9 @@
  * Notifications use Electron's native notifications (Windows toast when installed, with a balloon
  * fallback) plus a short attention bounce of the pet.
  */
-const { app, BrowserWindow, ipcMain, screen, Tray, Menu, nativeImage, Notification, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, screen, Tray, Menu, nativeImage, Notification, shell, protocol } = require('electron')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 const os = require('node:os')
 const fs = require('node:fs')
 const crypto = require('node:crypto')
@@ -22,6 +23,132 @@ const { SessionWatcher } = require('./session-watcher')
 /** Size of the transparent window; the pet draws itself inside it. */
 const WIN_W = 252
 const WIN_H = 320
+
+/** `--user-data-dir=<dir> --no-sandbox` is the theme preview / QA instance: never posts to DSH. */
+const PREVIEW_MODE = process.argv.some(arg => arg.startsWith('--user-data-dir='))
+
+/**
+ * Custom appearances live in one folder inside the pet's user data:
+ *
+ *   %APPDATA%\dsh-desktop-pet\
+ *   ├─ themes\    theme packs (theme.json + optional sprite sheets) — colours, fonts, card chrome
+ *   └─ skins\     sprite-sheet skins (skin.json + frames) — per-state frame animations
+ *
+ * Both are plain folders: the user drops a folder in, calls `pet.appearance.refresh()` from the
+ * renderer (or restarts the pet) and the new look shows up. `pet-theme.json` next to them stores
+ * the active theme, the active skin and the light/dark choice.
+ */
+const appearanceRoot = () => path.join(app.getPath('userData'))
+const themesDir = () => path.join(appearanceRoot(), 'themes')
+const skinsDir = () => path.join(appearanceRoot(), 'skins')
+const appearanceStateFile = () => path.join(appearanceRoot(), 'pet-theme.json')
+/** A sprite sheet larger than this is refused: the whole sheet is decoded on every frame. */
+const MAX_SPRITE_BYTES = 24 * 1024 * 1024
+const SPRITE_EXT = /\.(png|jpe?g|webp|gif|svg|avif|bmp)$/i
+/** Frames are loaded through this custom scheme so the page CSP can allow exactly these files. */
+const SPRITE_SCHEME = 'pet-sprite'
+
+function safeRelative(value) {
+  const text = String(value ?? '').replace(/\\/g, '/').trim()
+  if (!text || text.startsWith('/') || /^[a-zA-Z]:/.test(text)) return ''
+  if (text.split('/').some(part => part === '..' || part === '')) return ''
+  return text.replace(/^\.\//, '')
+}
+
+function readJsonFile(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return undefined }
+}
+
+/**
+ * One appearance folder → JSON skinned by the renderer. Unknown fields are kept: the renderer
+ * decides what it understands, so a newer pack does not break an older pet.
+ *
+ * The sprite sheets are reported two ways: `sprites` maps each declared sheet name to a resource
+ * URL (`pet-sprite://…`) the page can load, and `sprite` is the pack's own sprite block with those
+ * URLs already substituted, so the renderer can merge it over a preset as-is.
+ */
+function readAppearanceFolder(dir, manifestName, kind) {
+  const manifest = readJsonFile(path.join(dir, manifestName))
+  if (!manifest || typeof manifest !== 'object') return undefined
+  let baseUrl
+  try { baseUrl = pathToFileURL(dir).href } catch { baseUrl = '' }
+  const sprites = {}
+  const spriteSheets = {}
+  for (const [name, value] of Object.entries(manifest.sprite?.sheets ?? {})) {
+    const relative = safeRelative(value?.src)
+    if (!relative || !SPRITE_EXT.test(relative)) continue
+    const file = path.join(dir, relative)
+    try {
+      const stat = fs.statSync(file)
+      if (!stat.isFile() || stat.size > MAX_SPRITE_BYTES) continue
+    } catch { continue }
+    const src = `${SPRITE_SCHEME}://pack/${encodeURIComponent(dir)}/${relative.replace(/[#?]/g, encodeURIComponent)}`
+    const sheet = { ...value, src }
+    sprites[name] = sheet
+    spriteSheets[name] = sheet
+  }
+  const sprite = manifest.sprite && Object.keys(spriteSheets).length
+    ? { sheets: spriteSheets, states: manifest.sprite.states || manifest.sprite.animations || manifest.animations || {} }
+    : null
+  return { id: manifest.id, name: manifest.name, description: manifest.description, kind, dir, baseUrl, manifest, sprites, sprite }
+}
+
+/**
+ * Every usable appearance pack, plus the active selection. Folders that fail to parse are reported
+ * in `problems` instead of being silently dropped, so the settings UI can say what is wrong.
+ */
+function scanAppearance() {
+  const problems = []
+  const themes = []
+  const skins = []
+  for (const [dir, manifestName, kind, sink] of [
+    [themesDir(), 'theme.json', 'theme', themes],
+    [skinsDir(), 'skin.json', 'skin', skins],
+  ]) {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const folder = path.join(dir, entry.name)
+      const found = readAppearanceFolder(folder, manifestName, kind)
+      if (!found) { problems.push(`${kind === 'theme' ? 'themes' : 'skins'}/${entry.name}: 缺少可读取的 ${manifestName}`); continue }
+      found.id = String(found.id || entry.name).trim() || entry.name
+      found.folder = entry.name
+      sink.push(found)
+    }
+  }
+  themes.sort((a, b) => a.id.localeCompare(b.id))
+  skins.sort((a, b) => a.id.localeCompare(b.id))
+  const state = readJsonFile(appearanceStateFile()) || {}
+  return { themes, skins, problems, state: {
+    theme: typeof state.theme === 'string' ? state.theme : '',
+    skin: typeof state.skin === 'string' ? state.skin : '',
+    mode: state.mode === 'dark' || state.mode === 'light' ? state.mode : 'auto',
+  } }
+}
+
+function saveAppearanceState(patch) {
+  const current = readJsonFile(appearanceStateFile()) || {}
+  const next = { ...current, ...(patch && typeof patch === 'object' ? patch : {}) }
+  try {
+    fs.mkdirSync(appearanceRoot(), { recursive: true })
+    fs.writeFileSync(appearanceStateFile(), JSON.stringify(next, null, 2), 'utf8')
+  } catch { /* best effort: a read-only profile still runs with defaults */ }
+  return next
+}
+
+/** The appearance as one value, mirrored into the window settings for a restart to remember it. */
+let appearance = { theme: '', skin: '', mode: 'auto' }
+function applyThemePreferences(saved) {
+  const selection = saved && typeof saved === 'object' ? saved : {}
+  const state = scanAppearance().state
+  appearance = {
+    theme: typeof selection.appearance?.theme === 'string' ? selection.appearance.theme : state.theme,
+    skin: typeof selection.appearance?.skin === 'string' ? selection.appearance.skin : state.skin,
+    mode: selection.appearance?.mode || state.mode,
+  }
+  if (win && !win.isDestroyed()) win.webContents.send('pet:appearance-changed', appearance)
+}
 
 let win = null
 let tray = null
@@ -140,10 +267,15 @@ ipcMain.handle('pet:dragEnd', () => {
   saveSettings({ ...loadSettings(), x, y })
 })
 
-/** While a card or the composer is open the window must accept clicks; a bare pet can stay click-through. */
-ipcMain.handle('pet:setClickThrough', (_event, through) => {
+/**
+ * While a card or the composer is open the window must accept clicks; a bare pet stays click-through.
+ * `forward: true` would keep forwarding mouse moves to whatever is behind (so dragging still works
+ * over a card-less pet), but it also lets a single click fall through to that window — with a card
+ * open we want the click for ourselves.
+ */
+ipcMain.handle('pet:setClickThrough', (_event, through, options) => {
   if (!win || win.isDestroyed()) return
-  win.setIgnoreMouseEvents(Boolean(through), { forward: true })
+  win.setIgnoreMouseEvents(Boolean(through), { forward: options?.forward !== false })
 })
 
 ipcMain.handle('pet:resetPosition', () => { resetPosition() })
@@ -188,6 +320,79 @@ ipcMain.handle('pet:activate', () => {
   win.show()
   win.focus()
 })
+
+/* ────────────────────────────── appearance: themes & skins ─────────────────────────────── */
+
+/**
+ * Serve one sprite image from the appearance folders over `pet-sprite://`. The custom scheme
+ * keeps the page CSP strict (`img-src pet-sprite:`) while still letting the user point a pack at
+ * any local image. `pet-sprite://p/<folder>/<relative path>` where folder is `themes/<dir>` or
+ * `skins/<dir>`.
+ */
+function registerSpriteScheme() {
+  try {
+    protocol.handle(SPRITE_SCHEME, (request) => {
+      try {
+        // pet-sprite://pack/<encoded pack folder>/<relative path>
+        const url = new URL(request.url)
+        const host = decodeURIComponent(url.hostname || '')
+        if (host !== 'pack') return new Response('not found', { status: 404 })
+        // pathname: /<encoded folder>/<relative path…>; the folder may itself contain slashes once decoded.
+        const raw = url.pathname.split('/').filter(Boolean)
+        if (!raw.length) return new Response('not found', { status: 404 })
+        const folder = decodeURIComponent(raw[0])
+        const relative = safeRelative(raw.slice(1).map(decodeURIComponent).join('/'))
+        if (!relative || !SPRITE_EXT.test(relative)) return new Response('not found', { status: 404 })
+        const resolved = path.resolve(folder)
+        const allowed = [path.resolve(themesDir()), path.resolve(skinsDir())]
+        if (!allowed.some(root => resolved === root || resolved.startsWith(root + path.sep))) return new Response('not found', { status: 404 })
+        const target = path.resolve(resolved, relative)
+        if (!target.startsWith(resolved + path.sep)) return new Response('not found', { status: 404 })
+        const stat = fs.statSync(target)
+        if (!stat.isFile() || stat.size > MAX_SPRITE_BYTES) return new Response('too large', { status: 413 })
+        const body = fs.readFileSync(target)
+        const ext = path.extname(target).toLowerCase()
+        const type = ext === '.svg' ? 'image/svg+xml' : ext === '.gif' ? 'image/gif' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'application/octet-stream'
+        return new Response(body, { status: 200, headers: { 'content-type': type, 'cache-control': 'no-cache' } })
+      } catch { return new Response('not found', { status: 404 }) }
+    })
+  } catch { /* scheme already registered (hot reload in dev) */ }
+}
+
+ipcMain.handle('pet:appearance:get', () => {
+  const scanned = scanAppearance()
+  return { ...scanned, active: { ...appearance } }
+})
+
+ipcMain.handle('pet:appearance:refresh', () => {
+  const scanned = scanAppearance()
+  return { ...scanned, active: { ...appearance } }
+})
+
+ipcMain.handle('pet:appearance:select', (_event, patch) => {
+  const next = saveAppearanceState({
+    theme: typeof patch?.theme === 'string' ? patch.theme : appearance.theme,
+    skin: typeof patch?.skin === 'string' ? patch.skin : appearance.skin,
+    mode: patch?.mode === 'dark' || patch?.mode === 'light' ? patch.mode : 'auto',
+  })
+  appearance = { theme: next.theme, skin: next.skin, mode: next.mode }
+  saveSettings({ ...loadSettings(), appearance })
+  if (win && !win.isDestroyed()) win.webContents.send('pet:appearance-changed', appearance)
+  return appearance
+})
+
+/** Open the appearance folders in Explorer so the user can drop packs in them. */
+ipcMain.handle('pet:appearance:openFolder', (_event, which) => {
+  const target = which === 'skins' ? skinsDir() : themesDir()
+  try { fs.mkdirSync(target, { recursive: true }); shell.openPath(target) } catch { /* ignore */ }
+  return target
+})
+
+/** One sprite-sheet animation test kick: the renderer plays a state for a few seconds. */
+function cyclePreviewState(kind) {
+  if (!win || win.isDestroyed()) return
+  win.webContents.send('pet:preview-state', kind)
+}
 
 /* ────────────────────────────── bridge: state file ← page ─────────────────────────────── */
 
@@ -394,6 +599,7 @@ ipcMain.handle('pet:sendMessage', async (_event, text) => {
   const value = String(text ?? '').trim()
   if (!value) return { ok: false, error: 'empty', message: '说点什么吧' }
   if (value.length > 8000) return { ok: false, error: 'too-long', message: '消息太长了，最多 8000 字' }
+  if (PREVIEW_MODE) return { ok: false, error: 'preview', message: '预览模式不会发送到 DSH' }
   const heartbeat = readPageHeartbeat()
   if (!heartbeat) {
     logMessage('no page heartbeat; DSH bridge not loaded or the DSH window is closed')
@@ -443,10 +649,38 @@ function trayMenu() {
     { label: '回到右下角', click: () => resetPosition() },
     { label: '打开 DSH', click: () => ipcMain._openDsh?.() },
     { type: 'separator' },
+    {
+      label: '主题与动画…',
+      submenu: [
+        { label: '打开主题选择', click: () => { if (win) { win.show(); win.focus(); win.webContents.send('pet:open-appearance') } } },
+        { label: '打开主题文件夹', click: () => openAppearanceFolder('themes') },
+        { label: '打开动画皮肤文件夹', click: () => openAppearanceFolder('skins') },
+        { type: 'separator' },
+        ...appearancePreviewItems(),
+      ],
+    },
+    { type: 'separator' },
     { label: '测试提醒', click: () => showNotification('小栗子：提醒测试', '当对话完成时，我会这样提醒你。') },
     { type: 'separator' },
     { label: '退出小栗子', click: () => { app.isQuitting = true; app.quit() } },
   ])
+}
+
+function openAppearanceFolder(which) {
+  const target = which === 'skins' ? skinsDir() : themesDir()
+  try { fs.mkdirSync(target, { recursive: true }); shell.openPath(target) } catch { /* ignore */ }
+}
+
+/** Tray shortcuts to try each animation state on the pet without waiting for a real turn. */
+function appearancePreviewItems() {
+  const states = [
+    ['idle', '待机'], ['thinking', '思考中'], ['responding', '回复中'],
+    ['working', '处理中'], ['success', '完成'], ['error', '出错'],
+  ]
+  return states.map(([state, label]) => ({
+    label: `播放「${label}」`,
+    click: () => { if (win) { win.show(); win.focus(); cyclePreviewState(state) } },
+  }))
 }
 
 function updateTray() {
@@ -510,63 +744,121 @@ if (!app.requestSingleInstanceLock()) {
 }
 /**
  * The lock alone proved unreliable for this staged runtime (three concurrent launches each
- * received it), so the pet also keeps a heartbeat lock file. A new instance waits briefly, then
- * yields to a live owner, wakes it through the standard second-instance message, and exits.
+ * received it), so the pet also keeps a heartbeat lock file. A new instance waits (asynchronously —
+ * never blocking the main thread, which would stall Electron's own startup) for a live owner to
+ * move aside, then yields: it hands over through the standard second-instance message and exits.
  */
 const INSTANCE_FILE = path.join(bridgeRoot, 'dsh-pet-instance.json')
 let instanceOwner = false
-function readInstance() {
-  try { return JSON.parse(fs.readFileSync(INSTANCE_FILE, 'utf8')) } catch { return undefined }
+/** Which pet owns this process' user-data directory, for the `--user-data-dir` preview mode. */
+const USER_DATA_TAG = (() => {
+  try {
+    const arg = process.argv.find(value => value.startsWith('--user-data-dir='))
+    return arg ? crypto.createHash('sha1').update(arg).digest('hex').slice(0, 8) : ''
+  } catch { return '' }
+})()
+function instanceFile() {
+  return USER_DATA_TAG ? path.join(bridgeRoot, `dsh-pet-instance-${USER_DATA_TAG}.json`) : INSTANCE_FILE
 }
-function claimInstance() {
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const holder = readInstance()
-    // Another live pet owns the slot when its heartbeat is fresh and its pid answers. A stale record
-    // (a crashed run, or a pid that has since been reused) is retired and taken over.
-    const fresh = holder && Date.now() - Number(holder.at || 0) < 12000
-    const alive = fresh && isAlive(holder.pid)
-    if (!alive) {
-      try {
-        fs.mkdirSync(bridgeRoot, { recursive: true })
-        fs.writeFileSync(INSTANCE_FILE, JSON.stringify({ pid: process.pid, at: Date.now(), version: app.getVersion() }), 'utf8')
-        const confirm = readInstance()
-        if (confirm && Number(confirm.pid) === process.pid) { instanceOwner = true; return true }
-      } catch { /* retry */ }
-    }
-    // Another pet is up: ask it to come forward and step aside.
-    if (attempt === 9) {
-      app.quit()
-      process.exit(0)
-    }
-    sleepSync(250)
-  }
-  return false
+function readInstance() {
+  try { return JSON.parse(fs.readFileSync(instanceFile(), 'utf8')) } catch { return undefined }
+}
+function writeInstance() {
+  try {
+    fs.mkdirSync(bridgeRoot, { recursive: true })
+    fs.writeFileSync(instanceFile(), JSON.stringify({ pid: process.pid, at: Date.now(), version: app.getVersion() }), 'utf8')
+    const confirm = readInstance()
+    return Boolean(confirm && Number(confirm.pid) === process.pid)
+  } catch { return false }
+}
+/**
+ * Try to become the one pet. Returns 'owner' | 'yield' | 'retry'; the caller decides what a retry
+ * means, so this stays usable from an async loop that never blocks the event loop.
+ */
+function tryClaimInstance() {
+  const holder = readInstance()
+  // Another live pet owns the slot when its heartbeat is fresh and its pid answers. A stale record
+  // (a crashed run, or a pid that has since been reused) is retired and taken over.
+  const fresh = holder && Date.now() - Number(holder.at || 0) < 12000
+  const alive = fresh && isAlive(holder.pid)
+  if (alive) return 'yield'
+  if (writeInstance()) { instanceOwner = true; return 'owner' }
+  return 'retry'
 }
 function isAlive(pid) {
   if (!Number.isInteger(Number(pid)) || Number(pid) <= 0) return false
   try { process.kill(Number(pid), 0); return true } catch { return false }
 }
-function sleepSync(ms) { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* ignore */ } }
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+/**
+ * Settle the single-instance question without ever blocking the main thread. A `sleepSync` here
+ * used to park Electron's startup thread, so `whenReady()` resolved before the window factory could
+ * run and the app fell through its whole bootstrap without showing anything.
+ */
+async function settleInstance() {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const result = tryClaimInstance()
+    if (result === 'owner') return true
+    if (result === 'yield') {
+      // Another pet is up: ask it to come forward and step aside.
+      if (attempt === 9) { app.quit(); process.exit(0) }
+      await sleep(250)
+      continue
+    }
+    await sleep(120)
+  }
+  app.quit()
+  process.exit(0)
+  return false
+}
 function heartbeat() {
   if (!instanceOwner) return
-  try { fs.writeFileSync(INSTANCE_FILE, JSON.stringify({ pid: process.pid, at: Date.now(), version: app.getVersion() }), 'utf8') } catch { /* ignore */ }
+  try { fs.writeFileSync(instanceFile(), JSON.stringify({ pid: process.pid, at: Date.now(), version: app.getVersion() }), 'utf8') } catch { /* ignore */ }
 }
-claimInstance()
-setInterval(heartbeat, 4000).unref?.()
+/**
+ * Preview instances (own user-data dir) leave per-directory lock files behind; drop the ones whose
+ * owner is gone so the shared bridge folder does not collect stale records.
+ */
+function pruneStaleInstanceFiles() {
+  if (!USER_DATA_TAG) return
+  try {
+    for (const name of fs.readdirSync(bridgeRoot)) {
+      if (!/^dsh-pet-instance-[0-9a-f]{8}\.json$/.test(name)) continue
+      const file = path.join(bridgeRoot, name)
+      let record
+      try { record = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { record = undefined }
+      if (!record || !isAlive(record.pid)) { try { fs.unlinkSync(file) } catch { /* ignore */ } }
+    }
+  } catch { /* bridge folder may not exist yet */ }
+}
+pruneStaleInstanceFiles()
 app.on('second-instance', () => {
   if (win) { win.show(); win.focus() }
 })
 
-app.whenReady().then(() => {
+/** Boot: wait for Electron, settle who is the one pet, then show the window. */
+async function boot() {
+  await app.whenReady()
+  registerSpriteScheme()
+  setInterval(heartbeat, 4000).unref?.()
+  await settleInstance()
   // Notifications must be allowed for the pet to announce finished tasks.
   try { notificationsReady = Notification.isSupported() } catch { notificationsReady = false }
   createWindow()
-  createTray()
-  startWatcher()
+  if (!PREVIEW_MODE) createTray()
+  if (!PREVIEW_MODE) startWatcher()
   app.on('activate', () => { if (!win) createWindow() })
   setInterval(() => { readBridgeState(); readFeedState(); settleHandoff() }, 200)
   watchBridgeFiles()
-})
+  applyThemePreferences(loadSettings())
+}
+// Must run before `ready`: the page's first sprite sheet is requested right after load.
+try {
+  protocol.registerSchemesAsPrivileged([
+    { scheme: SPRITE_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, bypassCSP: false } },
+  ])
+} catch { /* a dev reload may have registered it already */ }
+void boot()
 
 /**
  * The page bridge writes its state every ~280 ms, so it is fresher than the log feed. Only let
@@ -591,6 +883,6 @@ app.on('before-quit', () => {
   if (watcher) watcher.stop()
   if (instanceOwner) {
     const holder = readInstance()
-    if (holder && Number(holder.pid) === process.pid) { try { fs.unlinkSync(INSTANCE_FILE) } catch { /* ignore */ } }
+    if (holder && Number(holder.pid) === process.pid) { try { fs.unlinkSync(instanceFile()) } catch { /* ignore */ } }
   }
 })

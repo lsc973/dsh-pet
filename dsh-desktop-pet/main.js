@@ -177,6 +177,15 @@ function saveSettings(next) {
 }
 
 const EDGE_MARGIN = 40
+/**
+ * Taskbar mode geometry. In this mode the pet's feet sit on the taskbar's top edge and the window
+ * is as short as the pet: the speech card opens upwards instead of pushing the feet off the bar.
+ */
+const TASKBAR_PET = 148
+const TASKBAR_CARD = 176
+const TASKBAR_PAD = 8
+/** Is the pet currently standing on the taskbar? */
+let taskbarMode = false
 
 function initialPosition(saved) {
   const area = screen.getPrimaryDisplay().workArea
@@ -188,10 +197,15 @@ function initialPosition(saved) {
 /** Nudge the window back inside the primary display when the saved spot left it partly off-screen. */
 function ensureOnScreen() {
   if (!win || win.isDestroyed()) return
-  const area = screen.getPrimaryDisplay().workArea
+  const display = screen.getPrimaryDisplay()
+  const area = display.workArea
+  const [, height] = win.getSize()
   const [x, y] = win.getPosition()
+  // Standing on the taskbar the window may reach the bottom of the SCREEN, not just the work area;
+  // in every other case it stays inside the work area so it never hides behind the bar.
+  const bottom = taskbarMode ? display.bounds.y + display.bounds.height : area.y + area.height
   const maxX = area.x + area.width - WIN_W
-  const maxY = area.y + area.height - WIN_H
+  const maxY = bottom - height
   const nextX = Math.min(Math.max(x, area.x), Math.max(area.x, maxX))
   const nextY = Math.min(Math.max(y, area.y), Math.max(area.y, maxY))
   if (nextX !== x || nextY !== y) {
@@ -233,19 +247,277 @@ function createWindow() {
   // Adopt whatever position Electron settles on, so the saved spot always matches the real one.
   win.on('moved', () => {
     if (!win || win.isDestroyed()) return
+    if (dragState.active) return // a drag ends with its own snap decision in pet:dragEnd
     const [wx, wy] = win.getPosition()
     saveSettings({ ...loadSettings(), x: wx, y: wy })
+    if (taskbarMode) {
+      // Walking keeps the window on the bar by itself; only re-sync when the user moves it by hand.
+      if (taskbarState.walking) taskbarState.x = wx
+      else syncTaskbarMode()
+    }
   })
   win.webContents.on('did-finish-load', () => {
     if (petState) win.webContents.send('pet:state', petState)
+    // The boot restore decides first (it may put the pet on the taskbar); only push here when the
+    // restore already ran, so the page never sees a "ground" state it then has to undo.
+    if (bootRestored) pushTaskbarState()
   })
-  win.once('show', () => setTimeout(ensureOnScreen, 120))
+  win.once('show', () => setTimeout(() => {
+    bootRestored = true
+    restoreTaskbarOnBoot(saved)
+    ensureOnScreen()
+    pushTaskbarState()
+  }, 120))
 }
 
+/**
+ * Put the pet back where it was left: if the last quit happened while it stood on the taskbar,
+ * snap it onto the bar again at the saved x; otherwise start walking only if it asked to be walking.
+ */
+let bootRestored = false
+function restoreTaskbarOnBoot(saved) {
+  if (!win || win.isDestroyed()) return
+  if (saved && saved.taskbar === true) {
+    const metrics = desktopMetrics()
+    const x = Number.isFinite(saved.x) ? saved.x : metrics.range.max
+    taskbarMode = true
+    taskbarCardHeight = TASKBAR_PET
+    setWindowSize(TASKBAR_PET)
+    win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
+    pushTaskbarState()
+    if (saved.walking === true) startWalking(-1)
+  }
+}
+
+/* ────────────────────────────── walking on the taskbar ─────────────────────────────── */
+
+/**
+ * "Standing on the taskbar" is geometry, not a magic mode: the window's bottom edge lines up with the
+ * top edge of the taskbar strip, so the pet's feet rest on the bar. When it stands there the window
+ * is pet-height and grows UPWARDS for the speech card, leaving the feet on the bar.
+ *
+ * Walking is a small main-process engine: a ~30 Hz timer nudges the window a few pixels along the
+ * bar, the renderer plays the walk animation and the walk direction, and the pet makes short
+ * random pauses (as if looking around) so it reads as strolling rather than sliding.
+ */
+
+/** Walk engine state: whether it strolls, which way, how fast, and when it takes a break. */
+const taskbarState = {
+  walking: false,
+  direction: 1,
+  speed: 26,        // px/s
+  speedFactor: 1,
+  pauseUntil: 0,    // wall ms until which the pet stands still
+  nextPauseAt: 0,   // wall ms when the next little rest starts
+  timer: null,
+  lastTick: 0,
+  x: null,
+}
+
+/** Current taskbar geometry; recomputed on every use so display/taskbar changes are picked up. */
+function desktopMetrics() {
+  const display = screen.getPrimaryDisplay()
+  const work = display.workArea
+  const bounds = display.bounds
+  const gap = Math.max(0, bounds.y + bounds.height - (work.y + work.height))
+  return {
+    scale: display.scaleFactor || 1,
+    lineDip: work.y + work.height,           // DIP y of the taskbar's top edge
+    taskbarHeightDip: gap,
+    autoHide: gap <= 8,
+    range: { min: work.x + 8, max: work.x + work.width - WIN_W - 8 },
+  }
+}
+
+/** Is the window's bottom edge currently resting on the taskbar's top edge? */
+function isOnTaskbar(win_, metrics) {
+  const [, height] = win_.getSize()
+  const [, y] = win_.getPosition()
+  return Math.abs(y + height - metrics.lineDip) <= 6
+}
+
+/** Window height in taskbar mode, as requested by the renderer (pet only ↔ pet + open card). */
+let taskbarCardHeight = TASKBAR_PET
+function clampTaskbarHeight(value) {
+  return Math.max(TASKBAR_PET, Math.min(TASKBAR_PET + TASKBAR_CARD + TASKBAR_PAD, Math.round(Number(value) || TASKBAR_PET)))
+}
+
+/** Re-assert the taskbar geometry: feet on the bar, height whatever the renderer needs. */
+function setWindowSize(height) {
+  if (!win || win.isDestroyed()) return
+  // A frameless window created with `resizable: false` ignores setSize on Windows; flip it on just
+  // for the call so the window really becomes pet-height (or tall enough for the open card).
+  const wasResizable = win.isResizable()
+  if (!wasResizable) win.setResizable(true)
+  win.setSize(WIN_W, height, false)
+  if (!wasResizable) win.setResizable(false)
+}
+
+function applyTaskbarGeometry() {
+  if (!win || win.isDestroyed() || !taskbarMode) return
+  const metrics = desktopMetrics()
+  const wanted = clampTaskbarHeight(taskbarCardHeight)
+  const [x] = win.getPosition()
+  const [, currentHeight] = win.getSize()
+  const nextY = metrics.lineDip - wanted
+  const nextX = Math.min(Math.max(x, metrics.range.min), metrics.range.max)
+  if (currentHeight === wanted && win.getPosition()[1] === nextY && x === nextX) return
+  if (currentHeight !== wanted) setWindowSize(wanted)
+  win.setPosition(nextX, nextY)
+  saveSettings({ ...loadSettings(), x: nextX, y: nextY, taskbar: true })
+}
+
+/** Snap the pet onto the taskbar (feet on its top edge) with the short pet window. */
+function enterTaskbarMode() {
+  if (!win || win.isDestroyed()) return false
+  stopWalking()
+  const metrics = desktopMetrics()
+  const [x] = win.getPosition()
+  taskbarMode = true
+  taskbarCardHeight = TASKBAR_PET
+  setWindowSize(TASKBAR_PET)
+  win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
+  saveSettings({ ...loadSettings(), x: win.getPosition()[0], y: win.getPosition()[1], taskbar: true })
+  // The page may be mid-load: push again once it is ready so the renderer flips to taskbar layout.
+  if (!win.webContents.isLoading()) pushTaskbarState()
+  else win.webContents.once('did-finish-load', () => pushTaskbarState())
+  return true
+}
+
+/** Leave taskbar mode: grow back to the normal window, keeping the pet's feet where they were. */
+function exitTaskbarMode() {
+  if (!taskbarMode) return
+  stopWalking()
+  taskbarMode = false
+  saveSettings({ ...loadSettings(), walking: false, taskbar: false })
+  if (win && !win.isDestroyed()) {
+    const [x, y] = win.getPosition()
+    const [, height] = win.getSize()
+    setWindowSize(WIN_H)
+    win.setPosition(x, y - (WIN_H - height))
+    saveSettings({ ...loadSettings(), x, y: y - (WIN_H - height), taskbar: false })
+  }
+  taskbarCardHeight = TASKBAR_PET
+  pushTaskbarState()
+}
+
+/**
+ * After a drag (or any user move): entering or leaving the taskbar strip flips the mode. While the
+ * pet is walking the engine owns the geometry, so this only runs for user-driven moves.
+ */
+function syncTaskbarMode() {
+  if (!win || win.isDestroyed()) return
+  const metrics = desktopMetrics()
+  const onBar = isOnTaskbar(win, metrics)
+  if (onBar && !taskbarMode) {
+    taskbarMode = true
+    taskbarCardHeight = TASKBAR_PET
+    setWindowSize(TASKBAR_PET)
+    applyTaskbarGeometry()
+    pushTaskbarState()
+  } else if (!onBar && taskbarMode) {
+    exitTaskbarMode()
+  } else if (taskbarMode) {
+    applyTaskbarGeometry()
+  }
+}
+function taskbarPayload() {
+  return {
+    mode: taskbarMode ? 'taskbar' : 'ground',
+    walking: taskbarState.walking,
+    direction: taskbarState.direction,
+    autoHide: desktopMetrics().autoHide,
+    height: taskbarCardHeight,
+  }
+}
+
+function pushTaskbarState() {
+  if (!win || win.isDestroyed()) return
+  win.webContents.send('pet:taskbar-state', taskbarPayload())
+}
+
+function startWalking(direction) {
+  if (!win || win.isDestroyed()) return
+  if (!taskbarMode) enterTaskbarMode()
+  taskbarState.walking = true
+  taskbarState.direction = direction >= 0 ? 1 : -1
+  taskbarState.pauseUntil = 0
+  taskbarState.nextPauseAt = Date.now() + 2000 + Math.random() * 3000
+  taskbarState.lastTick = Date.now()
+  pushTaskbarState()
+  if (!taskbarState.timer) {
+    taskbarState.timer = setInterval(walkTick, 33)
+    taskbarState.timer.unref?.()
+  }
+}
+
+function stopWalking() {
+  const wasWalking = taskbarState.walking
+  taskbarState.walking = false
+  if (taskbarState.timer) { clearInterval(taskbarState.timer); taskbarState.timer = null }
+  if (wasWalking && win && !win.isDestroyed()) {
+    win.webContents.send('pet:walk-state', { walking: false, direction: taskbarState.direction, resting: false })
+  }
+  if (wasWalking) pushTaskbarState()
+}
+
+/** One tick: drift by speed*dt, bounce at the range ends, and pause now and then. */
+function walkTick() {
+  if (!taskbarState.walking || !win || win.isDestroyed()) return
+  if (!win.isVisible()) return
+  const now = Date.now()
+  const dt = Math.min(0.12, (now - taskbarState.lastTick) / 1000)
+  taskbarState.lastTick = now
+  const metrics = desktopMetrics()
+  if (taskbarState.pauseUntil && now < taskbarState.pauseUntil) return
+  if (taskbarState.pauseUntil && now >= taskbarState.pauseUntil) { taskbarState.pauseUntil = 0; taskbarState.nextPauseAt = now + 2500 + Math.random() * 4500; win.webContents.send('pet:walk-state', { walking: true, direction: taskbarState.direction, resting: false }) }
+  if (now >= taskbarState.nextPauseAt) {
+    taskbarState.pauseUntil = now + 500 + Math.random() * 1500
+    win.webContents.send('pet:walk-state', { walking: false, direction: taskbarState.direction, resting: true })
+    return
+  }
+  const [x, y] = win.getPosition()
+  let nextX = x + taskbarState.direction * taskbarState.speed * taskbarState.speedFactor * dt
+  if (nextX <= metrics.range.min) { nextX = metrics.range.min; taskbarState.direction = 1 }
+  if (nextX >= metrics.range.max) { nextX = metrics.range.max; taskbarState.direction = -1 }
+  const rx = Math.round(nextX)
+  if (rx !== x) {
+    win.setPosition(rx, y)
+    saveSettings({ ...loadSettings(), x: rx, y })
+  }
+  taskbarState.x = rx
+  win.webContents.send('pet:walk-state', { walking: true, direction: taskbarState.direction, resting: false })
+}
+
+ipcMain.handle('pet:taskbar:get', () => taskbarPayload())
+
+ipcMain.handle('pet:taskbar:enter', () => { enterTaskbarMode(); return taskbarPayload() })
+
+ipcMain.handle('pet:taskbar:leave', () => { exitTaskbarMode(); return taskbarPayload() })
+
+ipcMain.handle('pet:taskbar:walk', (_event, direction) => {
+  if (taskbarState.walking) {
+    stopWalking()
+    saveSettings({ ...loadSettings(), walking: false })
+  } else {
+    startWalking(Number(direction) >= 0 ? 1 : -1)
+    saveSettings({ ...loadSettings(), walking: true })
+  }
+  return taskbarPayload()
+})
+
+ipcMain.handle('pet:taskbar:height', (_event, value) => {
+  taskbarCardHeight = clampTaskbarHeight(value)
+  applyTaskbarGeometry()
+  return taskbarPayload()
+})
+
+ipcMain.handle('pet:taskbar:metrics', () => desktopMetrics())
 /* ────────────────────────────── drag / window control IPC ─────────────────────────────── */
 
 ipcMain.handle('pet:drag', (_event, delta) => {
   if (!win || win.isDestroyed()) return
+  if (!dragState.active) { dragState.active = true; stopWalking() }
   const [x, y] = win.getPosition()
   const scale = screen.getPrimaryDisplay().scaleFactor || 1
   const next = clampToDisplays(
@@ -255,6 +527,8 @@ ipcMain.handle('pet:drag', (_event, delta) => {
   win.setPosition(next.x, next.y)
 })
 
+const dragState = { active: false }
+
 ipcMain.handle('pet:dragStart', () => {
   if (!win || win.isDestroyed()) return null
   const [x, y] = win.getPosition()
@@ -263,9 +537,34 @@ ipcMain.handle('pet:dragStart', () => {
 
 ipcMain.handle('pet:dragEnd', () => {
   if (!win || win.isDestroyed()) return
+  dragState.active = false
   const [x, y] = win.getPosition()
   saveSettings({ ...loadSettings(), x, y })
+  // Dropping the pet near the taskbar snaps it on; dragging it up onto the desktop frees it.
+  const metrics = desktopMetrics()
+  const [, height] = win.getSize()
+  if (Math.abs(y + height - metrics.lineDip) <= 18 || y + height >= metrics.lineDip) {
+    snapToTaskbar(x)
+  } else if (taskbarMode) {
+    exitTaskbarMode()
+    ensureOnScreen()
+  }
 })
+
+/** Put the pet on the taskbar at (or near) a given x, feet exactly on the bar. */
+function snapToTaskbar(x) {
+  if (!win || win.isDestroyed()) return
+  const metrics = desktopMetrics()
+  stopWalking()
+  taskbarMode = true
+  if (!taskbarCardHeight) taskbarCardHeight = TASKBAR_PET
+  taskbarCardHeight = clampTaskbarHeight(taskbarCardHeight)
+  const rx = Math.min(Math.max(Math.round(x ?? win.getPosition()[0]), metrics.range.min), metrics.range.max)
+  setWindowSize(taskbarCardHeight)
+  win.setPosition(rx, metrics.lineDip - taskbarCardHeight)
+  saveSettings({ ...loadSettings(), x: rx, y: metrics.lineDip - taskbarCardHeight, taskbar: true })
+  pushTaskbarState()
+}
 
 /**
  * While a card or the composer is open the window must accept clicks; a bare pet stays click-through.
@@ -282,11 +581,16 @@ ipcMain.handle('pet:resetPosition', () => { resetPosition() })
 
 function resetPosition() {
   if (!win || win.isDestroyed()) return
+  stopWalking()
   const area = screen.getPrimaryDisplay().workArea
-  const x = area.x + area.width - WIN_W - EDGE_MARGIN
-  const y = area.y + area.height - WIN_H - EDGE_MARGIN
+  const metrics = desktopMetrics()
+  // Right-clicking a pet that is on the taskbar leaves it on the taskbar, at the right end.
+  const height = taskbarMode ? taskbarCardHeight || TASKBAR_PET : WIN_H
+  setWindowSize(height)
+  const x = metrics.range.max
+  const y = taskbarMode ? metrics.lineDip - height : area.y + area.height - height - EDGE_MARGIN
   win.setPosition(x, y)
-  saveSettings({ ...loadSettings(), x, y })
+  saveSettings({ ...loadSettings(), x, y, ...(taskbarMode ? { taskbar: true } : {}) })
   setTimeout(ensureOnScreen, 80)
 }
 
@@ -637,7 +941,7 @@ function createTray() {
   updateTray()
   tray.on('click', () => {
     if (!win) { createWindow(); return }
-    if (win.isVisible()) { trayHide = true; win.hide() } else { trayHide = false; win.show(); win.focus() }
+    if (win.isVisible()) { stopWalking(); trayHide = true; win.hide() } else { trayHide = false; win.show(); win.focus() }
   })
   tray.on('double-click', () => { if (win) { win.show(); win.focus(); win.webContents.send('pet:open-chat') } })
 }
@@ -648,6 +952,11 @@ function trayMenu() {
     { label: '和小栗子说话', click: () => { if (win) { win.show(); win.focus(); win.webContents.send('pet:open-chat') } } },
     { label: '回到右下角', click: () => resetPosition() },
     { label: '打开 DSH', click: () => ipcMain._openDsh?.() },
+    { type: 'separator' },
+    taskbarMode
+      ? { label: taskbarState.walking ? '停下脚步' : '在任务栏上散步', click: () => { if (taskbarState.walking) stopWalking(); else startWalking(1) } }
+      : { label: '站到任务栏上', click: () => { if (win) { win.show(); enterTaskbarMode() } } },
+    { label: '离开任务栏（回到桌面）', enabled: taskbarMode, click: () => exitTaskbarMode() },
     { type: 'separator' },
     {
       label: '主题与动画…',
@@ -881,6 +1190,16 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   app.isQuitting = true
   if (watcher) watcher.stop()
+  // Remember where the pet stood when the user quit (on the bar, and whether it was strolling).
+  try {
+    const saved = loadSettings()
+    if (win && !win.isDestroyed() && taskbarMode) {
+      const [x, y] = win.getPosition()
+      saveSettings({ ...saved, x, y, taskbar: true, walking: taskbarState.walking })
+    } else {
+      saveSettings({ ...saved, taskbar: false, walking: false })
+    }
+  } catch { /* best effort */ }
   if (instanceOwner) {
     const holder = readInstance()
     if (holder && Number(holder.pid) === process.pid) { try { fs.unlinkSync(instanceFile()) } catch { /* ignore */ } }

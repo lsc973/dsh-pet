@@ -31,6 +31,20 @@ body {
 body.dark { color-scheme: dark; }
 #stage { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 4px 4px 0; }
 
+/* ── standing on the taskbar: pet at the bottom, card opens upwards ── */
+body.taskbar #stage { flex-direction: column-reverse; justify-content: flex-start; padding: 4px 4px 2px; }
+body.taskbar .card { margin: 0 0 4px; animation: popUp .16s ease-out; }
+/* the card's tail now points down, at the pet below it */
+body.taskbar .card::before {
+  top: auto; bottom: -6px; border-left: none; border-top: none;
+  border-right: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+@keyframes popUp { from { opacity: 0; transform: translateY(-6px) scale(.97) } to { opacity: 1; transform: none } }
+/* walking: a small step bob so the drift reads as walking; the whole pet flips by direction */
+body.taskbar .pet.walking .lo-body, body.taskbar .pet.walking .sprite { animation: stepBob .34s ease-in-out infinite; }
+body.taskbar .pet.face-left .art, body.taskbar .pet.face-left .sprite { transform: scaleX(-1); }
+@keyframes stepBob { 0%,100% { transform: translateY(0) rotate(0) } 50% { transform: translateY(-3px) rotate(-1.4deg) } }
+
 /* ── the pet ── */
 .pet {
   position: relative; width: 128px; height: 128px; flex: none; margin: 0 auto;
@@ -372,6 +386,34 @@ function setCard(open) {
   card.hidden = !open
   if (!open) { composerOpen = false; setAppearanceOpen(false) }
   host?.setClickThrough?.(false, { forward: !open }).catch?.(() => {})
+  requestLayout()
+}
+
+/**
+ * Taskbar mode layout. On the taskbar the window is only as tall as the pet, so the card opens
+ * UPWARDS: `#stage` flips to column-reverse and the window grows to fit the card, with the pet's
+ * feet staying glued to the bar. When the card is closed the window shrinks back to pet height,
+ * so the bar never has an invisible block of window above the pet swallowing clicks.
+ */
+let taskbarMode = 'ground'
+let layoutTimer = null
+function requestLayout() {
+  if (taskbarMode !== 'taskbar') return
+  if (layoutTimer) return
+  layoutTimer = setTimeout(() => {
+    layoutTimer = null
+    if (taskbarMode !== 'taskbar') return
+    const petHeight = 132
+    const cardHeight = cardOpen ? (appearanceOpen ? 262 : composerOpen ? 222 : 190) : 0
+    const height = Math.min(360, petHeight + (cardHeight ? cardHeight + 14 : 6))
+    host?.setTaskbarHeight?.(height)
+  }, 20)
+}
+
+function applyTaskbarMode(mode) {
+  taskbarMode = mode === 'taskbar' ? 'taskbar' : 'ground'
+  document.body.classList.toggle('taskbar', taskbarMode === 'taskbar')
+  requestLayout()
 }
 
 function setAppearanceOpen(open) {
@@ -533,6 +575,20 @@ host?.onCelebrate?.(() => {
 host?.onOpenChat?.(() => { openComposer() })
 host?.onOpenAppearance?.(() => { openAppearance() })
 host?.onAppearance?.(async () => { await loadAppearance() })
+host?.onTaskbarState?.(payload => {
+  if (!payload) return
+  applyTaskbarMode(payload.mode)
+  if (payload.mode !== 'taskbar') return
+  if (payload.walking) pet.classList.add('walking')
+  else pet.classList.remove('walking')
+  pet.classList.toggle('face-left', Number(payload.direction) < 0)
+  requestLayout()
+})
+host?.onWalkState?.(info => {
+  if (!info) return
+  pet.classList.toggle('walking', Boolean(info.walking))
+  pet.classList.toggle('face-left', Number(info.direction) < 0)
+})
 host?.onPreviewState?.(kind => {
   previewState = STATES.includes(kind) ? kind : ''
   if (previewTimer) clearTimeout(previewTimer)

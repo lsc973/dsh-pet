@@ -42,4 +42,20 @@ contextBridge.exposeInMainWorld('petHost', {
   onOpenAppearance: listener => listen('pet:open-appearance', listener),
   /** Tray asked to preview one animation state ('idle' | 'thinking' | ...). */
   onPreviewState: listener => listen('pet:preview-state', listener),
+
+  /* ── walking on the taskbar ── */
+  /** Current taskbar state: { mode: 'taskbar'|'ground', walking, direction, autoHide }. */
+  getTaskbar: () => ipcRenderer.invoke('pet:taskbar:get'),
+  /** Snap the pet's feet onto the taskbar. */
+  enterTaskbar: () => ipcRenderer.invoke('pet:taskbar:enter'),
+  /** Leave the taskbar and go back to the desktop. */
+  leaveTaskbar: () => ipcRenderer.invoke('pet:taskbar:leave'),
+  /** Start walking (±direction) or stop if it is already walking. */
+  toggleWalk: direction => ipcRenderer.invoke('pet:taskbar:walk', direction),
+  /** Tell main how tall the window must be in taskbar mode as cards open and close. */
+  setTaskbarHeight: height => ipcRenderer.invoke('pet:taskbar:height', height),
+  /** Taskbar mode / walking changed. */
+  onTaskbarState: listener => listen('pet:taskbar-state', listener),
+  /** Per-tick walk animation state (walking now? which way?). */
+  onWalkState: listener => listen('pet:walk-state', listener),
 })

@@ -1,0 +1,14 @@
+{
+  "name": "dsh-desktop-pet",
+  "version": "1.0.0",
+  "description": "独立桌面小栗子：可拖到桌面任意位置、浮在所有程序上方，跟随 DeepSeek Harness 对话状态。",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "node start.cjs",
+    "direct": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^41.10.7"
+  }
+}

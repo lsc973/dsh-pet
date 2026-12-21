@@ -1,0 +1,4 @@
+- insert:
+    - id: pet-bridge
+      name: dsh-pet-bridge
+      config: {}

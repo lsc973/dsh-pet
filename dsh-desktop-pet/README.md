@@ -1,0 +1,121 @@
+# 小栗子 · 独立桌面宠物
+
+一个**独立于 DeepSeek Harness 之外**的桌面宠物：无边框、透明、始终置顶，可以拖到桌面的任何位置，
+浮在其他软件上方；它会读取 DSH 的会话日志，在对话进行中显示进度，在对话结束时弹出提醒卡片。
+
+它不修改 DSH 的安装包；页面侧的 `dsh-pet-bridge` 插件负责把桌宠里输入的消息送进当前对话。
+
+## 快速开始
+
+```powershell
+cd dsh-desktop-pet
+npm install        # 首次安装 Electron 运行时
+node start.cjs     # 启动小栗子
+```
+
+启动后小栗子出现在主显示器右下角，并常驻系统托盘。
+
+## 交互
+
+| 操作 | 效果 |
+|---|---|
+| 拖动小栗子 | 移动窗口到桌面任意位置，松手后记住位置 |
+| 单击小栗子 | 展开 / 收起状态卡片 |
+| 对话进行中 | 小栗子左右晃动 + 头顶灯泡，徽标显示 `•`，卡片显示当前进度文字 |
+| 对话完成 | 小栗子跳一下 + 徽标变 `✓`，自动弹出卡片显示最近回复 |
+| 出错了 | 徽标变 `!`，卡片显示错误状态 |
+| 卡片里输入一句话 | 通过 `dsh-pet-bridge` 提交到 DSH 当前打开的对话 |
+| 右键小栗子 | 回到屏幕右下角 |
+| 托盘图标单击 | 隐藏 / 显示 |
+| 托盘菜单 | 显示、回到右下角、退出 |
+
+卡片上的「打开 DSH」会把 DeepSeek Harness 主窗口调到前台；「知道了」收起卡片。
+
+## 它如何感知 DSH 的对话
+
+DSH 每产生一个事件就向会话日志追加一个 zstd 帧：
+
+```
+%USERPROFILE%\.dsh\sessions\<工作区>\<会话ID>\session.v4.jsonl.zstd
+```
+
+`session-watcher.js` 每 0.8 秒扫描一次会话目录：
+
+1. 找到最近被写入的会话文件（`stat` 只读取文件大小与修改时间，空闲时几乎没有开销）；
+2. 只解码文件尾部的若干帧（zstd 帧可能互相引用，所以按帧边界顺序解码）；
+3. 用事件流推导状态：
+
+| 事件 | 推导结果 |
+|---|---|
+| `turn/start` | `busy` / 正在思考 |
+| `tool/call` | `busy` / 正在处理 `<工具名>` |
+| `assistant/message`（含 text） | `busy` / 正在回复，并记录回复内容 |
+| `turn/end` | `success`，本轮回复作为卡片正文 |
+| `turn/end`（aborted / error） | `error` |
+
+只有真正含文字的 assistant 消息才会被当作回复，纯工具调用不会污染卡片内容。
+
+## 从桌宠给 DSH 发消息（页面桥接）
+
+`../dsh-pet-plugin/`（包名 `dsh-pet-bridge`，当前版本 `1.0.1`，安装方式见仓库根目录 README）
+提供页面侧桥接：
+
+- 页面里的 `lib/client.js` 每 2 秒 `POST /heartbeat` 到宿主在 `127.0.0.1` 随机端口上的 HTTP 服务，由宿主写出心跳
+  `%LOCALAPPDATA%\dsh-desktop-pet\dsh-pet-page.json` 并镜像 `dsh-pet-state.json`（桥接在线、当前会话、是否在跑回合）；
+- 在桌宠卡片里输入消息后，主进程写入 `dsh-pet-handoff.json`（带一次性 token 与会话 id），
+  页面桥接取走后调用 `conversation.input.for(...).setDraft(text)`，60ms 后 `submit(undefined, 'click')`
+  把内容提交到**当前打开的对话**，再写回 `dsh-pet-handoff-result.json`；
+- 若打开卡片后对话被切换过，token/会话不匹配，页面桥接会回报 `session-switched` 而不会发错对话；
+- 若 DSH 窗口没开或桥接不在线，桌宠 12 秒后提示超时并在 `dsh-pet-message.log` 留痕。
+
+上报与回执见仓库根目录 README 的「本机文件协议速查」。
+
+**注意**：插件在安装/改版后需要「完全重启 DSH」（退出到托盘图标右键退出再打开）才会在页面里生效。
+
+## 项目结构
+
+```
+dsh-desktop-pet/
+├─ start.cjs            启动器：把应用与运行时暂存到 %LOCALAPPDATA%\dsh-desktop-pet 后启动
+├─ main.js              主进程：透明置顶窗口、拖拽、托盘、位置记忆、消息握手
+├─ preload.js           contextBridge 桥接（拖拽 / 托盘 / 状态推送）
+├─ session-watcher.js   读取并解读 DSH 会话日志
+├─ renderer/
+│  ├─ index.html
+│  └─ app.js            无框架渲染：小栗子表情、气泡卡片、状态动画
+└─ assets/tray.png      托盘图标
+```
+
+## 为什么用 `start.cjs` 启动
+
+Electron 的可执行文件如果直接放在 DSH 工作区目录里启动，会被本机的安全软件（火绒 / 360 / Defender）
+在 GUI 初始化阶段拦截，表现为启动即崩溃（`0xC0000005`）。启动器先把应用与运行时复制到
+`%LOCALAPPDATA%\dsh-desktop-pet`，再从那里启动，绕开该路径策略；同时它会剔除 DSH 工具环境里注入的
+`ELECTRON_RUN_AS_NODE`（否则 Electron 会以纯 Node 模式运行，`ipcMain` 直接为 undefined）。
+
+## 已知限制
+
+- 只在当前用户会话内可见。已接入自启（见下节）。
+- 位置以 Electron 的逻辑坐标（DIP）保存，主显示器缩放比例变化后可能需要右键「回到右下角」重新定位。
+- 会话状态来自日志文件，因此日志写入有约 1 秒以内的延迟。
+- 发消息要求 DSH 主窗口打开且 `dsh-pet-bridge` 已在页面加载（心跳新鲜）；否则会明确提示。
+
+## 随 DSH / 开机自启
+
+`launcher/` 下的脚本把小栗子接到 DSH 的启动入口：
+
+- `launcher/start-dsh-pet.cjs`：启动令牌。先同步并拉起小栗子（三次错峰启动，主进程的单实例心跳锁
+  `dsh-pet-instance.json` 保证只留一个），再启动原版 DSH 客户端。
+- `launcher/setup-autostart.ps1`：把开始菜单 / 桌面 / 启动文件夹里指向 `DeepSeek Harness.exe` 的快捷方式
+  改到令牌，并登记登录启动项。`-Status` 查看、`-Disable` 停用（恢复原快捷方式）、无参数重新启用。
+- 原始快捷方式备份在 `%LOCALAPPDATA%\dsh-desktop-pet\launcher-backup`；未改动 DSH 安装目录本身。
+- 启动日志：`%LOCALAPPDATA%\dsh-desktop-pet\dsh-pet-autostart.log`。
+
+因此：点开始菜单/桌面的「DeepSeek Harness」、或登录 Windows，都会先出现小栗子再出现 DSH；
+重复启动只保留一只。
+
+## 与页面版插件的关系
+
+旧的页面内版本 `dsh-little-orbit` 已在 profile 的 `cordis.patch.yml` 里通过
+`- id: little-orbit` + `disabled: true` 停用，因此桌面上只剩这一个独立版小栗子。
+若要恢复页面版，把该条目的 `disabled: true` 改为 `false` 并重启 DSH 即可。

@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "Desktop pet bridge",
+    "description": "Streams DSH conversation state to the Chestnut desktop pet and sends messages typed on the pet to the current conversation."
+  },
+  "pet": {
+    "connected": "Chestnut connected",
+    "sending": "Sending",
+    "sent": "Sent",
+    "noSession": "No conversation is open; create one in DSH first"
+  }
+}

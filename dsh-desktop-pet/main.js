@@ -28,6 +28,36 @@ const WIN_H = 320
 const PREVIEW_MODE = process.argv.some(arg => arg.startsWith('--user-data-dir='))
 
 /**
+ * Identity Windows shows for the pet.
+ *
+ * The pet runs on the bare Electron runtime (`electron.exe` staged into %LOCALAPPDATA%), which
+ * Windows otherwise treats as the generic "Electron" app: the atom icon shows up in the taskbar
+ * preview and hovering/right-clicking the window offers "Electron / 固定到任务栏 / 关闭窗口".
+ * A product name, an AppUserModelID and our own icon make the window a real application called
+ * 小栗子. The AppUserModelID must be set before anything creates a window or notification.
+ */
+const APP_NAME = '小栗子'
+const APP_ID = 'com.deepseek-harness.desktop-pet'
+const ICON_PNG = path.join(__dirname, 'assets', 'icon.png')
+
+function applyAppIdentity() {
+  // Pinning userData to the historical folder keeps settings, themes, skins and the pet's window
+  // position after the product name changes: Electron would otherwise move them to %APPDATA%\小栗子.
+  try { app.setPath('userData', path.join(app.getPath('appData'), 'dsh-desktop-pet')) } catch { /* keep default */ }
+  try { app.setName(APP_NAME) } catch { /* older Electron */ }
+  try {
+    if (process.platform === 'win32') app.setAppUserModelId(APP_ID)
+  } catch { /* ignore: non-Windows or already set */ }
+}
+
+/** Window/tray icon: the chestnut, at the size each consumer wants. */
+function appIcon(size = 256) {
+  const image = nativeImage.createFromPath(ICON_PNG)
+  return image.isEmpty() ? null : image.resize({ width: size, height: size, quality: 'best' })
+}
+
+
+/**
  * Custom appearances live in one folder inside the pet's user data:
  *
  *   %APPDATA%\dsh-desktop-pet\
@@ -232,7 +262,8 @@ function createWindow() {
     fullscreenable: false,
     hasShadow: false,
     focusable: true,
-    title: '小栗子',
+    title: APP_NAME,
+    icon: ICON_PNG,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1034,10 +1065,11 @@ function showNotification(title, body) {
   if (!Notification.isSupported()) return false
   try {
     const n = new Notification({
-      title: title || '小栗子',
+      title: title || APP_NAME,
       body: body || '',
       silent: false,
       timeoutType: 'default',
+      icon: appIcon(64) || undefined,
     })
     n.on('click', () => { if (win && !win.isDestroyed()) { win.show(); win.focus() } })
     n.show()
@@ -1152,9 +1184,9 @@ ipcMain.handle('pet:sendMessage', async (_event, text) => {
 /* ────────────────────────────── tray ─────────────────────────────── */
 
 function createTray() {
-  const iconPath = path.join(__dirname, 'assets', 'tray.png')
-  let image = nativeImage.createFromPath(iconPath)
-  if (image.isEmpty()) image = nativeImage.createEmpty()
+  // The tray wants a 16px icon (32 on high-DPI); the app icon is the same chestnut.
+  let image = nativeImage.createFromPath(path.join(__dirname, 'assets', 'tray.png'))
+  if (image.isEmpty()) image = appIcon(16) || nativeImage.createEmpty()
   tray = new Tray(image)
   updateTray()
   tray.on('click', () => {
@@ -1264,9 +1296,15 @@ ipcMain._openDsh = () => {
   if (fs.existsSync(exe)) { try { shell.openPath(exe) } catch { /* ignore */ } }
 }
 
+// Windows identity (name / AppUserModelID / icon) before any window or notification exists.
+applyAppIdentity()
+
 // One companion only: a second launch (logon autostart racing a click, a re-run of the launcher)
 // exits immediately and wakes the running pet instead of stacking another window on top of it.
-if (!app.requestSingleInstanceLock()) {
+// A preview/QA instance (`--user-data-dir=...`) is its own application instance and must never be
+// blocked by the real pet: the Electron requestSingleInstanceLock() is process-wide per app id, so
+// it is skipped there (the heartbeat lock file below is already keyed per user-data dir).
+if (!PREVIEW_MODE && !app.requestSingleInstanceLock()) {
   app.quit()
   process.exit(0)
 }

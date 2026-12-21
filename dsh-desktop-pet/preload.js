@@ -58,4 +58,14 @@ contextBridge.exposeInMainWorld('petHost', {
   onTaskbarState: listener => listen('pet:taskbar-state', listener),
   /** Per-tick walk animation state (walking now? which way?). */
   onWalkState: listener => listen('pet:walk-state', listener),
+
+  /* ── idle strolling ── */
+  /** Debug/QA: feed a synthetic state into the main process exactly like the bridge does. */
+  reportState: next => ipcRenderer.invoke('pet:state:inject', next),
+  /** Tell main whether the pet is in use: { cardOpen, hover }. */
+  reportIdle: info => ipcRenderer.invoke('pet:ui:idle', info),
+  /** Is the automatic stroll enabled right now? */
+  getIdleWalk: () => ipcRenderer.invoke('pet:idlewalk:get'),
+  /** Turn the automatic stroll on/off (persisted). */
+  setIdleWalk: enabled => ipcRenderer.invoke('pet:idlewalk:set', enabled),
 })

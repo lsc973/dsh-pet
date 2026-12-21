@@ -386,7 +386,17 @@ function setCard(open) {
   card.hidden = !open
   if (!open) { composerOpen = false; setAppearanceOpen(false) }
   host?.setClickThrough?.(false, { forward: !open }).catch?.(() => {})
+  reportIdle()
   requestLayout()
+}
+
+/**
+ * Tell the main process whether the user is interacting with the pet (card open, pointer over it).
+ * The idle engine uses those flags to pause the automatic stroll while the pet is in use.
+ */
+let hoverState = false
+function reportIdle() {
+  host?.reportIdle?.({ cardOpen, hover: hoverState })?.catch?.(() => {})
 }
 
 /**
@@ -497,8 +507,13 @@ function openAppearance() {
 
 /* ── drag: move the OS window itself ────────────────────────── */
 let drag = null
+// Hovering the pet pauses an automatic stroll, so it does not walk away from the cursor.
+pet.addEventListener('pointerenter', () => { hoverState = true; reportIdle() })
+pet.addEventListener('pointerleave', () => { hoverState = false; reportIdle() })
 pet.addEventListener('pointerdown', event => {
   if (event.button !== 0) return
+  hoverState = true
+  reportIdle()
   drag = { x: event.screenX, y: event.screenY, moved: false, id: event.pointerId }
   try { pet.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
 })
@@ -556,7 +571,7 @@ host?.onState?.(applyState)
  * exactly the way the main process would, and read back what the pet is showing.
  */
 window.__dshPetDebug = {
-  pushState: next => { applyState(next); return { state: { ...state }, preview: previewState } },
+  pushState: next => { if (window.petHost && window.petHost.reportState) window.petHost.reportState(next); else applyState(next); return { state: { ...state }, preview: previewState } },
   get: () => ({
     state: { ...state },
     appearance: { theme: appearance.themeId, skin: appearance.skinId, dark: appearance.isDark, hasSprite: appearance.hasSprite },

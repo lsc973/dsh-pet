@@ -255,6 +255,16 @@ function createWindow() {
       if (taskbarState.walking) taskbarState.x = wx
       else syncTaskbarMode()
     }
+    // A person may have moved the pet (or something else did). Pointing at it and grabbing it count as
+    // interaction: the automatic stroll waits for the next quiet spell instead of wandering off again.
+    if (idleWalk.enabled && !dragState.active && !taskbarState.walking) {
+      win.webContents.send('pet:idle-moved', { x: wx, y: wy })
+    }
+    // A person may have moved the pet (or something else did). Pointing at it and grabbing it count as
+    // interaction: the automatic stroll waits for the next quiet spell instead of wandering off again.
+    if (idleWalk.enabled && !dragState.active && !taskbarState.walking) {
+      win.webContents.send('pet:idle-moved', { x: wx, y: wy })
+    }
   })
   win.webContents.on('did-finish-load', () => {
     if (petState) win.webContents.send('pet:state', petState)
@@ -420,6 +430,8 @@ function syncTaskbarMode() {
   } else if (taskbarMode) {
     applyTaskbarGeometry()
   }
+  // Any manual reposition is interaction: restart the idle clock so it does not walk off right away.
+  resetIdleClock()
 }
 function taskbarPayload() {
   return {
@@ -439,6 +451,18 @@ function pushTaskbarState() {
 function startWalking(direction) {
   if (!win || win.isDestroyed()) return
   if (!taskbarMode) enterTaskbarMode()
+  // A stroll ends by itself after a while; the idle engine picks it up again on the next quiet spell,
+  // so the pet never paces the bar for an hour.
+  if (idleWalk.strollTimer) clearTimeout(idleWalk.strollTimer)
+  idleWalk.strollTimer = setTimeout(() => {
+    idleWalk.strollTimer = null
+    if (!taskbarState.walking) return
+    const auto = idleWalk.autoWalking
+    stopWalking()
+    if (auto && taskbarMode) exitTaskbarMode()
+    resetIdleClock()
+  }, 20000 + Math.random() * 40000)
+  idleWalk.strollTimer.unref?.()
   taskbarState.walking = true
   taskbarState.direction = direction >= 0 ? 1 : -1
   taskbarState.pauseUntil = 0
@@ -455,6 +479,7 @@ function stopWalking() {
   const wasWalking = taskbarState.walking
   taskbarState.walking = false
   if (taskbarState.timer) { clearInterval(taskbarState.timer); taskbarState.timer = null }
+  if (idleWalk.strollTimer) { clearTimeout(idleWalk.strollTimer); idleWalk.strollTimer = null }
   if (wasWalking && win && !win.isDestroyed()) {
     win.webContents.send('pet:walk-state', { walking: false, direction: taskbarState.direction, resting: false })
   }
@@ -496,12 +521,16 @@ ipcMain.handle('pet:taskbar:enter', () => { enterTaskbarMode(); return taskbarPa
 ipcMain.handle('pet:taskbar:leave', () => { exitTaskbarMode(); return taskbarPayload() })
 
 ipcMain.handle('pet:taskbar:walk', (_event, direction) => {
+  // A walk the user asked for is not an idle stroll: the idle engine must leave it alone.
+  idleWalk.autoWalking = false
   if (taskbarState.walking) {
     stopWalking()
     saveSettings({ ...loadSettings(), walking: false })
   } else {
+    // Manual walks are not replayed on the next start: waking up to a pet pacing the taskbar is
+    // surprising. The idle engine takes over once it has been quiet again.
     startWalking(Number(direction) >= 0 ? 1 : -1)
-    saveSettings({ ...loadSettings(), walking: true })
+    saveSettings({ ...loadSettings(), walking: false })
   }
   return taskbarPayload()
 })
@@ -513,6 +542,175 @@ ipcMain.handle('pet:taskbar:height', (_event, value) => {
 })
 
 ipcMain.handle('pet:taskbar:metrics', () => desktopMetrics())
+
+/* ────────────────────────────── idle strolling ─────────────────────────────── */
+
+/**
+ * When nothing is happening the pet gets bored and goes for a walk on the taskbar by itself.
+ *
+ * "Nothing happening" is judged from the pet state the main process already tracks (turns, tool
+ * calls, success toasts) plus real user activity: an open card, the mouse over the pet, or a drag
+ * all count as busy. Rules:
+ *
+ *   idle for IDLE_BEFORE_WALK_MS  → go up on the taskbar (if not already there) and stroll
+ *   state turns busy              → stop right away; an auto-started walk also returns to the desktop
+ *   card opened / hovered / drag  → pause until it is idle again
+ *
+ * On by default; turn it off from the tray menu or `{"idleWalk": false}` in pet-window.json.
+ */
+const IDLE_BEFORE_WALK_MS = Number(process.env.PET_IDLE_WALK_MS) > 0 ? Number(process.env.PET_IDLE_WALK_MS) : 9000
+const idleWalk = {
+  enabled: true,
+  /** True when the current walk was started by the idle engine (not by the user pressing 散步). */
+  autoWalking: false,
+  timer: null,
+  /** Wall ms when the pet became busy (turn started); 0 while idle. */
+  busySince: 0,
+  /** Whether the last state seen by pushState counted as busy (for edge-triggered clock resets). */
+  busyCounted: false,
+  /** Timer that ends a single stroll after a random 20-60 s so the pet never walks forever. */
+  strollTimer: null,
+  /** Wall ms when the current quiet spell began. */
+  idleSince: Date.now(),
+  hover: false,
+  cardOpen: false,
+}
+
+function petIsBusy() {
+  const status = petState?.status
+  return status === 'busy' || status === 'success' || status === 'error'
+}
+
+/**
+ * Should the current state keep the pet from strolling? A "busy" state from the log-feed fallback
+ * is ignored while the page bridge is fresh: the feed follows the most recently written session
+ * log, which may be some other conversation working in the background, while the page knows what
+ * the user is actually looking at.
+ */
+function countsAsBusy() {
+  if (!petIsBusy()) return false
+  const pageFresh = pageConnected && pageConnectedAt && Date.now() - pageConnectedAt < PAGE_BRIDGE_FRESH_MS
+  return !(pageFresh && petState?.fromBridge !== true)
+}
+
+/**
+ * How long the pet has been idle. `busySince` marks an ongoing busy/interactive spell (its length,
+ * not the quiet time, is what matters then); otherwise the clock runs from `idleSince`, so a pet
+ * that has been quiet for an hour stays quiet instead of being restarted every second.
+ */
+function idleSinceMs() {
+  if (idleWalk.busySince) return Date.now() - idleWalk.busySince
+  return Date.now() - idleWalk.idleSince
+}
+
+/** Start the idle clock now (state changed, card opened, pointer entered, walk stopped...). */
+function resetIdleClock() {
+  idleWalk.busySince = 0
+  idleWalk.idleSince = Date.now()
+}
+
+function canStroll() {
+  if (!idleWalk.enabled) return false
+  if (!win || win.isDestroyed() || !win.isVisible()) return false
+  if (idleWalk.hover || idleWalk.cardOpen || dragState.active) return false
+  if (countsAsBusy()) return false
+  if (taskbarState.walking) return false
+  return idleSinceMs() >= IDLE_BEFORE_WALK_MS
+}
+
+/** Start strolling because the pet is bored. Remembers that this walk was automatic. */
+function startIdleWalk() {
+  if (!canStroll()) return false
+  idleWalk.autoWalking = true
+  const direction = Math.random() < 0.5 ? -1 : 1
+  const wasOnBar = taskbarMode
+  if (!wasOnBar) {
+    // Coming up from the desktop: land at the right end so the first stroll crosses the bar.
+    const metrics = desktopMetrics()
+    taskbarMode = true
+    taskbarCardHeight = TASKBAR_PET
+    setWindowSize(TASKBAR_PET)
+    win.setPosition(metrics.range.max, metrics.lineDip - TASKBAR_PET)
+    saveSettings({ ...loadSettings(), x: metrics.range.max, y: metrics.lineDip - TASKBAR_PET, taskbar: true })
+  }
+  startWalking(direction)
+  return true
+}
+
+/**
+ * Stop strolling. `fromIdleEngine` means the pet got busy: only then does an automatic walk also
+ * hop back down to the desktop, so a walk the user asked for is left alone.
+ */
+function stopIdleWalk(fromIdleEngine) {
+  const wasAuto = idleWalk.autoWalking
+  stopWalking()
+  idleWalk.autoWalking = false
+  if (fromIdleEngine && wasAuto && taskbarMode) exitTaskbarMode()
+  resetIdleClock()
+}
+
+/**
+ * One-second heartbeat: cheap (memory + isVisible). It keeps the idle clock correct while busy and
+ * sends the pet for a stroll once the quiet spell is long enough.
+ */
+function idleTick() {
+  if (!win || win.isDestroyed()) return
+  const busy = countsAsBusy() || idleWalk.cardOpen || idleWalk.hover || dragState.active
+  if (busy) {
+    // Remember when the busy spell started, so idleness is counted from when it ends.
+    if (!idleWalk.busySince) idleWalk.busySince = Date.now()
+    if (taskbarState.walking && idleWalk.autoWalking) stopIdleWalk(true)
+    return
+  }
+  if (idleWalk.busySince) resetIdleClock()
+  if (!taskbarState.walking && canStroll()) startIdleWalk()
+}
+
+function startIdleLoop() {
+  if (idleWalk.timer) return
+  idleWalk.timer = setInterval(idleTick, 1000)
+  idleWalk.timer.unref?.()
+}
+
+function setIdleWalkEnabled(enabled) {
+  idleWalk.enabled = Boolean(enabled)
+  resetIdleClock()
+  saveSettings({ ...loadSettings(), idleWalk: idleWalk.enabled })
+  if (!idleWalk.enabled && idleWalk.autoWalking) stopIdleWalk(false)
+  updateTray()
+  return idleWalk.enabled
+}
+
+/** Renderer tells us when the user opens the card or hovers the pet, so the stroll can pause. */
+ipcMain.handle('pet:ui:idle', (_event, info) => {
+  let changed = false
+  if (info && typeof info.cardOpen === 'boolean' && info.cardOpen !== idleWalk.cardOpen) { idleWalk.cardOpen = info.cardOpen; changed = true }
+  if (info && typeof info.hover === 'boolean' && info.hover !== idleWalk.hover) { idleWalk.hover = info.hover; changed = true }
+  if (!changed) return { enabled: idleWalk.enabled, walking: taskbarState.walking }
+  if (idleWalk.cardOpen || idleWalk.hover) {
+    if (!idleWalk.busySince) idleWalk.busySince = Date.now()
+    if (taskbarState.walking && idleWalk.autoWalking) stopIdleWalk(true)
+  } else {
+    // Left alone again: give it a moment before it wanders off.
+    resetIdleClock()
+  }
+  return { enabled: idleWalk.enabled, walking: taskbarState.walking }
+})
+
+ipcMain.handle('pet:idlewalk:get', () => ({ enabled: idleWalk.enabled, autoWalking: idleWalk.autoWalking, idleForMs: idleSinceMs() }))
+
+ipcMain.handle('pet:idlewalk:set', (_event, enabled) => ({ enabled: setIdleWalkEnabled(enabled), autoWalking: idleWalk.autoWalking }))
+
+/**
+ * QA / preview hook: inject a synthetic state through the same pushState path the bridge and the
+ * watcher use, so screenshot and idle-walk smoke scripts exercise the real bookkeeping.
+ */
+ipcMain.handle('pet:state:inject', (_event, next) => {
+  if (!next || typeof next !== 'object') return petState
+  pushState({ ...next, fromBridge: false, at: Date.now() })
+  return petState
+})
+
 /* ────────────────────────────── drag / window control IPC ─────────────────────────────── */
 
 ipcMain.handle('pet:drag', (_event, delta) => {
@@ -736,8 +934,28 @@ function pushState(next) {
   } else if (next && next.fromBridge === true) {
     pageConnected = false
   }
+  const previousStatus = petState?.status
   petState = next
   if (win && !win.isDestroyed()) win.webContents.send('pet:state', next)
+  // Only a real status CHANGE touches the idle clock: the bridge rewrites its state file every
+  // second even while idle, and heartbeats must not keep the pet from going for a walk.
+  //
+  // The page bridge is authoritative. The log-feed fallback only knows the most recent session log,
+  // which may belong to another conversation — when it reports "busy" while the page says idle, we
+  // are looking at background work, not at the user's turn, so such a state must not count as busy
+  // (otherwise the pet would never be allowed to stroll).
+  if (typeof idleWalk !== 'undefined' && idleWalk) {
+    const busy = countsAsBusy()
+    const wasBusy = idleWalk.busyCounted === true
+    idleWalk.busyCounted = busy
+    if (busy) {
+      if (!idleWalk.busySince || previousStatus !== next.status) idleWalk.busySince = Date.now()
+      if (taskbarState.walking && idleWalk.autoWalking) stopIdleWalk(true)
+    } else if (wasBusy) {
+      // Work just ended (or the log feed's background turn does not count): the quiet spell starts now.
+      resetIdleClock()
+    }
+  }
   updateTray()
 }
 
@@ -953,6 +1171,7 @@ function trayMenu() {
     { label: '回到右下角', click: () => resetPosition() },
     { label: '打开 DSH', click: () => ipcMain._openDsh?.() },
     { type: 'separator' },
+    { label: '闲着的时候自己散步', type: 'checkbox', checked: idleWalk.enabled, click: () => setIdleWalkEnabled(!idleWalk.enabled) },
     taskbarMode
       ? { label: taskbarState.walking ? '停下脚步' : '在任务栏上散步', click: () => { if (taskbarState.walking) stopWalking(); else startWalking(1) } }
       : { label: '站到任务栏上', click: () => { if (win) { win.show(); enterTaskbarMode() } } },
@@ -1160,6 +1379,11 @@ async function boot() {
   setInterval(() => { readBridgeState(); readFeedState(); settleHandoff() }, 200)
   watchBridgeFiles()
   applyThemePreferences(loadSettings())
+  // Idle strolling: on unless the user turned it off in a previous session.
+  const savedSettings = loadSettings()
+  idleWalk.enabled = savedSettings.idleWalk !== false
+  resetIdleClock()
+  startIdleLoop()
 }
 // Must run before `ready`: the page's first sprite sheet is requested right after load.
 try {

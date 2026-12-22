@@ -1034,9 +1034,23 @@ function readFeedState() {
     feedStamp = stat.mtimeMs
     const raw = JSON.parse(fs.readFileSync(feedFile, 'utf8'))
     if (!raw || typeof raw !== 'object' || !raw.sessionId) return
-    // While the page bridge is alive it owns the pet state (it follows page-side events the log
-    // feed cannot see yet). Only when the page goes quiet for a few seconds does the log feed fill in.
-    if (pageConnected && pageConnectedAt && Date.now() - pageConnectedAt < PAGE_BRIDGE_FRESH_MS) return
+    /**
+     * The page bridge usually owns the pet state (it follows page-side events the log feed cannot
+     * see yet), so while its heartbeat is fresh the feed is ignored — EXCEPT when the feed says the
+     * session is running and the bridge says it is not. Two things make the bridge under-report:
+     * a background DSH window is timer-throttled (its heartbeat can lag by a minute) and its
+     * running-detection depends on a page-side status table. The session log is written by the Host
+     * itself, so "the log says busy" is the stronger signal; without this the pet sat on 待命 while
+     * a turn was running.
+     */
+    const pageFresh = pageConnected && pageConnectedAt && Date.now() - pageConnectedAt < PAGE_BRIDGE_FRESH_MS
+    if (pageFresh) {
+      const feedBusy = raw.status === 'busy' || raw.status === 'error' || raw.status === 'success'
+      if (!feedBusy) return
+      const current = petState
+      const bridgeSaysIdle = !current || current.status === 'idle'
+      if (!bridgeSaysIdle) return
+    }
     const next = {
       status: raw.status === 'busy' ? 'busy' : raw.status === 'error' ? 'error' : raw.status === 'success' ? 'success' : 'idle',
       activity: raw.activity || '',

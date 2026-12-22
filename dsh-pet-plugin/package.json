@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-bridge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "小栗子桌面宠物桥接：把页面里的会话状态同步给独立桌宠窗口，并把桌宠窗口里输入的消息提交到当前对话。",
   "type": "module",

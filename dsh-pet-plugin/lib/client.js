@@ -127,16 +127,87 @@ function sessionIdOf(binding) {
   return typeof id === 'string' ? id : ''
 }
 
-/** Whether that Session currently runs a turn (used only for the heartbeat). */
+/**
+ * Whether the given Session currently runs a turn.
+ *
+ * The client services moved between DSH releases, so every known shape is tried, from newest to
+ * oldest, and the first definite answer wins:
+ *   1. `uiSession.sessionStatus.getSnapshot()` — the 0.2/0.3 status table (`Map<sessionId,
+ *      { running, pendingInteraction, completionUnread }>`), also exposed as `uiSession.status`;
+ *   2. `uiSession.sessionStatus.get(sessionId)` — the older Map-like accessor;
+ *   3. `sessions.list` rows (`byId[id].running`, `byId[id].status === 'running'`) — the controller's
+ *      own list, the same data the status table is seeded from;
+ *   4. `uiSession` binding's session store snapshot (`openState === 'open'` is NOT running — only an
+ *      explicit `running: true` counts).
+ * Anything that throws or returns nothing simply falls through; "cannot tell" reports false rather
+ * than claiming work that may not be there.
+ */
 function runningOf(ctx, sessionId) {
+  if (!sessionId) return false
+  const readStatus = (status) => {
+    if (!status) return undefined
+    if (typeof status === 'boolean') return status
+    if (typeof status === 'object') return status.running === true ? true : status.running === false ? false : undefined
+    return undefined
+  }
+  const fromTable = (table) => {
+    if (!table) return undefined
+    try {
+      if (isFn(table.get) && !isFn(table.getSnapshot)) { const v = readStatus(table.get(sessionId)); if (v !== undefined) return v }
+    } catch { /* Map access on a proxy may throw */ }
+    const snapshots = []
+    try { if (isFn(table.getSnapshot)) snapshots.push(table.getSnapshot()) } catch { /* ignore */ }
+    try { if (isFn(table.get)) { const whole = table.get(); if (whole instanceof Map) snapshots.push(whole) } } catch { /* ignore */ }
+    for (const snapshot of snapshots) {
+      if (!snapshot) continue
+      if (snapshot instanceof Map) {
+        const v = readStatus(snapshot.get(sessionId))
+        if (v !== undefined) return v
+        continue
+      }
+      if (typeof snapshot === 'object') {
+        if (typeof snapshot.get === 'function') {
+          try { const v = readStatus(snapshot.get(sessionId)); if (v !== undefined) return v } catch { /* not a map-like */ }
+        }
+        const v = readStatus(snapshot[sessionId])
+        if (v !== undefined) return v
+      }
+    }
+    return undefined
+  }
   try {
     const uiSession = service(ctx, 'uiSession')
-    const statuses = snap(uiSession && uiSession.sessionStatus)
-    if (statuses && isFn(statuses.get) && sessionId) {
-      const status = statuses.get(sessionId)
-      if (status && typeof status === 'object') return status.running === true
+    for (const holder of [uiSession, service(ctx, 'sessionStatus')]) {
+      if (!holder) continue
+      for (const candidate of [holder.sessionStatus, holder.status, holder]) {
+        const v = fromTable(candidate)
+        if (v !== undefined) return v
+      }
     }
-  } catch { /* status table not ready */ }
+  } catch { /* service missing on this DSH version */ }
+  try {
+    const sessions = service(ctx, 'sessions')
+    const list = sessions && (isFn(sessions.list && sessions.list.getSnapshot) ? sessions.list : sessions.list)
+    const snapshot = list && isFn(list.getSnapshot) ? list.getSnapshot() : snap(list)
+    const rows = snapshot && (snapshot.byId || snapshot.rows)
+    if (rows) {
+      const row = typeof rows.get === 'function' ? rows.get(sessionId) : rows[sessionId]
+      if (row) {
+        if (row.running === true) return true
+        if (row.running === false) return false
+        if (row.status === 'running' || row.status === 'busy' || row.status === 'streaming') return true
+      }
+    }
+  } catch { /* list not ready */ }
+  try {
+    const binding = currentBinding(ctx)
+    const session = binding && binding.session
+    const snapState = session && isFn(session.getSnapshot) ? session.getSnapshot() : snap(session)
+    if (snapState && typeof snapState === 'object') {
+      if (snapState.running === true) return true
+      if (snapState.running === false) return false
+    }
+  } catch { /* binding store not ready */ }
   return false
 }
 

@@ -185,6 +185,43 @@ const zh = {
 
 const STATE_LABEL = { idle: '待机', thinking: '思考', responding: '回复', working: '处理', success: '完成', error: '出错' }
 
+/**
+ * Friendly wording for tool calls. `activity` is the raw tool name from the session log (pwsh,
+ * cua_run_code, read_image…) — show what the user is doing, not the internal identifier. Tool
+ * names are matched case-insensitively so a renamed or differently-cased tool still maps.
+ */
+const TOOL_LABEL = {
+  pwsh: '运行命令', bash: '运行命令', shell: '运行命令', cmd: '运行命令', sh: '运行命令', terminal: '运行命令',
+  read: '读取文件', read_file: '读取文件', write: '写入文件', write_file: '写入文件',
+  edit: '编辑文件', apply_patch: '编辑文件', delete: '删除文件', move: '移动文件', copy: '复制文件',
+  glob: '查找文件', grep: '搜索内容', search: '搜索内容', find_files: '查找文件', list_dir: '查看目录',
+  webfetch: '浏览网页', web_fetch: '浏览网页', websearch: '搜索网页', web_search: '搜索网页',
+  read_image: '查看图片', image_view: '查看图片', view_image: '查看图片',
+  cua_run_code: '操作电脑', computer_use: '操作电脑', cua: '操作电脑',
+  modlens_read_image: '识别图片', todo_write: '整理待办', get_goal: '查看目标', create_goal: '设定目标', update_goal: '更新目标',
+  ask_user_question: '等待你的选择', present: '展示结果', job_output: '查看后台任务', job_list: '查看后台任务',
+  job_kill: '停止后台任务', workflow: '调度子任务', spawn_agent: '调度子任务', send_message: '发送消息',
+  skill: '调用技能', list_agents: '查看子任务', read_pdf: '读取文档', office: '处理文档', docx: '处理文档', xlsx: '处理表格', ppt: '制作演示',
+}
+/** Friendly activity name: 'thinking' / 'responding' pass through; tools become short Chinese labels. */
+function activityLabel(activity) {
+  const raw = String(activity ?? '').trim()
+  if (!raw || raw === 'thinking' || raw === 'responding') return raw
+  const known = TOOL_LABEL[raw] || TOOL_LABEL[raw.toLowerCase()]
+  if (known) return known
+  // Skill names look like `namespace:skill-name`: give the readable half rather than the raw id.
+  const tail = raw.includes(':') ? raw.slice(raw.lastIndexOf(':') + 1) : raw
+  const pretty = tail.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return pretty ? pretty.slice(0, 24) : '工具'
+}
+/** Status line for a busy state: 思考 / 回复 / 正在处理 · 运行命令. */
+function busyLabel(current) {
+  const activity = current.activity || ''
+  if (activity === 'responding') return zh.responding
+  if (activity && activity !== 'thinking') return `${zh.working} · ${activityLabel(activity)}`
+  return zh.thinking
+}
+
 const host = window.petHost
 
 /* ── DOM skeleton ───────────────────────────────────────────── */
@@ -445,12 +482,7 @@ let appearanceOpen = false
 let sending = false
 
 function statusLabel(current) {
-  if (current.status === 'busy') {
-    const activity = current.activity || ''
-    if (activity === 'responding') return zh.responding
-    if (activity && !['thinking', 'responding'].includes(activity)) return `${zh.working} · ${activity}`
-    return zh.thinking
-  }
+  if (current.status === 'busy') return busyLabel(current)
   if (current.status === 'success') return zh.success
   if (current.status === 'error') return zh.error
   return zh.idle
@@ -467,8 +499,8 @@ function render() {
   dotEl.className = 'dot ' + status
   titleEl.textContent = state.title || state.workspace || ''
   textEl.textContent = state.status === 'busy' && !state.text
-    ? (state.activity && !['thinking', 'responding'].includes(state.activity)
-      ? `${zh.working}：${state.activity}` : zh.thinking)
+    ? (state.activity && state.activity !== 'thinking'
+      ? `${zh.working}：${activityLabel(state.activity)}` : zh.thinking)
     : state.text || zh.idleText
   const face = pet.querySelector('.face')
   const sleeping = pet.querySelector('.sleeping')

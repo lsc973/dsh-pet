@@ -35,7 +35,7 @@ const STATE_FIXTURES = {
   idle: { status: 'idle', title: '', text: '', activity: '' },
   thinking: { status: 'busy', activity: 'thinking', title: '主题与动画', text: '' },
   responding: { status: 'busy', activity: 'responding', title: '主题与动画', text: '好的，我来给桌宠加上主题和逐帧动画。' },
-  working: { status: 'busy', activity: 'pwsh', title: '主题与动画', text: '' },
+  working: { status: 'busy', activity: 'cua_run_code', title: '主题与动画', text: '' },
   success: { status: 'success', activity: '', title: '主题与动画', text: '已全部完成，随时可以检查效果。' },
   error: { status: 'error', activity: '', title: '主题与动画', text: '出了点问题，请再试一次。' },
 }

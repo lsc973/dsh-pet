@@ -109,7 +109,7 @@ DSH 每产生一个事件就向会话日志追加一个 zstd 帧：
 | 事件 | 推导结果 |
 |---|---|
 | `turn/start` | `busy` / 正在思考 |
-| `tool/call` | `busy` / 正在处理 `<工具名>` |
+| `tool/call` | `busy` / 正在处理 `<工具>`（`pwsh`、`cua_run_code` 等内部工具名会在卡片里显示成「运行命令」「操作电脑」等标签） |
 | `assistant/message`（含 text） | `busy` / 正在回复，并记录回复内容 |
 | `turn/end` | `success`，本轮回复作为卡片正文 |
 | `turn/end`（aborted / error） | `error` |

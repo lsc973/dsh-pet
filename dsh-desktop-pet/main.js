@@ -41,6 +41,21 @@ const APP_ID = 'com.deepseek-harness.desktop-pet'
 const ICON_PNG = path.join(__dirname, 'assets', 'icon.png')
 
 function applyAppIdentity() {
+  // Preview/QA instances get an ephemeral userData under %TEMP% instead of the real one. The
+  // identity below pins the normal pet to the historical folder (%APPDATA%\dsh-desktop-pet); if it
+  // also overrode `--user-data-dir=` the preview would read the user's position/theme and write
+  // its synthetic walks, idle clock and settings back into the pet the user is actually using.
+  if (PREVIEW_MODE) {
+    try {
+      const temp = require('node:os').tmpdir()
+      const arg = process.argv.find(value => value.startsWith('--user-data-dir='))
+      const dir = arg.slice('--user-data-dir='.length)
+      if (path.resolve(dir).toLowerCase().startsWith(path.resolve(temp).toLowerCase())) app.setPath('userData', dir)
+      else app.setPath('userData', path.join(temp, 'dsh-pet-preview-ud'))
+    } catch { /* preview without a writable temp dir: Electron's default remains */ }
+    try { app.setName(APP_NAME) } catch { /* older Electron */ }
+    return
+  }
   // Pinning userData to the historical folder keeps settings, themes, skins and the pet's window
   // position after the product name changes: Electron would otherwise move them to %APPDATA%\小栗子.
   try { app.setPath('userData', path.join(app.getPath('appData'), 'dsh-desktop-pet')) } catch { /* keep default */ }
@@ -930,16 +945,29 @@ function cyclePreviewState(kind) {
 /* ────────────────────────────── bridge: state file ← page ─────────────────────────────── */
 
 const bridgeRoot = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'dsh-desktop-pet')
-const stateFile = path.join(bridgeRoot, 'dsh-pet-state.json')
-const feedFile = path.join(bridgeRoot, 'dsh-pet-feed.json')
+/**
+ * Preview/QA instances (`--user-data-dir=` in %TEMP%) read the bridge files of the real pet as a
+ * live DSH can be connected at the same time. Copying the feed/state into the preview's own temp
+ * folder keeps screenshots reproducible: a real turn switching to "thinking" cannot overwrite a
+ * synthetic "working · pwsh" fixture halfway through a capture.
+ */
+const previewBridgeRoot = PREVIEW_MODE ? path.join(app.getPath('userData'), 'bridge-preview') : ''
+if (previewBridgeRoot) { try { fs.mkdirSync(previewBridgeRoot, { recursive: true }) } catch { /* ignore */ } }
+if (previewBridgeRoot) {
+  for (const name of ['dsh-pet-state.json', 'dsh-pet-feed.json', 'dsh-pet-page.json', 'dsh-pet-handoff-result.json']) {
+    try { fs.copyFileSync(path.join(bridgeRoot, name), path.join(previewBridgeRoot, name)) } catch { /* file missing */ }
+  }
+}
+const stateFile = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-state.json')
+const feedFile = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-feed.json')
 /** The page bridge's heartbeat: `{ bridge: true, connected, sessionId, running, at }`. */
-const pageFile = path.join(bridgeRoot, 'dsh-pet-page.json')
+const pageFile = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-page.json')
 /** One-shot hand-off files: the pet writes the request, the page writes the result. */
-const handoffFile = path.join(bridgeRoot, 'dsh-pet-handoff.json')
-const handoffResultFile = path.join(bridgeRoot, 'dsh-pet-handoff-result.json')
+const handoffFile = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-handoff.json')
+const handoffResultFile = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-handoff-result.json')
 /** Debug trail for the messaging path (appended on failures only). */
-const messageLog = path.join(bridgeRoot, 'dsh-pet-message.log')
-for (const dir of [bridgeRoot]) { try { fs.mkdirSync(dir, { recursive: true }) } catch { /* ignore */ } }
+const messageLog = path.join(previewBridgeRoot || bridgeRoot, 'dsh-pet-message.log')
+for (const dir of [previewBridgeRoot || bridgeRoot]) { try { fs.mkdirSync(dir, { recursive: true }) } catch { /* ignore */ } }
 
 function logMessage(line) {
   try { fs.appendFileSync(messageLog, new Date().toISOString() + ' ' + line + '\n', 'utf8') } catch { /* best effort */ }

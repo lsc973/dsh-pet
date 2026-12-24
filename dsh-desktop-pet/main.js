@@ -849,9 +849,11 @@ function stopPointerPoll() {
   if (pointerPollTimer) { clearInterval(pointerPollTimer); pointerPollTimer = null }
 }
 /**
- * Polls the real cursor from main (~30 Hz): a click-through window does not reliably receive hover
+ * Polls the real cursor from main (~40 Hz): a click-through window does not reliably receive hover
  * moves, so the renderer is told where the pointer is and decides, via elementFromPoint, whether it
- * is over the pet/card. Cheap: one Win32 call per tick.
+ * is over the pet/card. Cheap: one Win32 call per tick. Sent every tick on purpose: an update
+ * skipped for "cursor did not move" can miss the renderer listener right after a reload and leave
+ * the window click-through while the pointer is visibly on the pet.
  */
 function startPointerPoll(owner) {
   stopPointerPoll()
@@ -861,13 +863,12 @@ function startPointerPoll(owner) {
     if (dragState.active) return // the renderer owns pointer capture while dragging
     const pt = CursorPoint()
     if (!pt) return
-    if (pt.x === pointerPoll.pointer.x && pt.y === pointerPoll.pointer.y) return
-    pointerPoll.pointer = { x: pt.x, y: pt.y }
+    // Emit on every tick, not only when the cursor moves: a click can land on the first tick
+    // after the renderer (re)attached its listener, and a missed update would leave the window
+    // click-through while the pointer sits on the pet — the click then goes to the desktop.
     const [wx, wy] = win.getPosition()
-    const clientX = pt.x - wx
-    const clientY = pt.y - wy
-    win.webContents.send('pet:pointer', { hover: true, clientX, clientY })
-  }, 33)
+    win.webContents.send('pet:pointer', { hover: true, clientX: pt.x - wx, clientY: pt.y - wy })
+  }, 24)
   pointerPollTimer.unref?.()
 }
 function setPointerTracker(enabled) {

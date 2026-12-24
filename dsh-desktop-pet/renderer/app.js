@@ -422,10 +422,53 @@ function setCard(open) {
   cardOpen = open
   card.hidden = !open
   if (!open) { composerOpen = false; setAppearanceOpen(false) }
-  host?.setClickThrough?.(false, { forward: !open }).catch?.(() => {})
+  syncPointer()
   reportIdle()
   requestLayout()
 }
+
+/* ── click-through: only the pet and real controls take clicks ───────────────
+ * The window is 252×320 for the whole lifetime, but the pet is 128×128 and the card only fills a
+ * strip below it. Leaving the whole window opaque swallowed clicks in that invisible padding
+ * (you could not click what was beside the pet). Main toggles ignoreMouseEvents as the pointer
+ * enters/leaves the actual pet/card, so transparent areas pass clicks through to the app behind.
+ */
+let pointerOverInteractive = false
+let dragging = false
+let pointerSyncFrame = 0
+let lastPointer = { clientX: -1, clientY: -1 }
+const INTERACTIVE_SELECTOR = '.pet, .card'
+function syncPointer(forceThrough) {
+  if (pointerSyncFrame) return
+  pointerSyncFrame = requestAnimationFrame(() => {
+    pointerSyncFrame = 0
+    const through = forceThrough === undefined ? !(pointerOverInteractive || dragging) : forceThrough
+    host?.setClickThrough?.(through, { forward: true })?.catch?.(() => {})
+    // A resting pointer where a card just appeared/disappeared: re-read the OS cursor once the
+    // layout above has settled (pop animations are ~160 ms, height requests are debounced ~20 ms).
+    host?.probePointer?.()?.catch?.(() => {})
+  })
+}
+function setPointerOver(value) {
+  if (pointerOverInteractive === value) return
+  pointerOverInteractive = value
+  pet.classList.toggle('hover', value)
+  syncPointer()
+}
+// Re-check where the cursor is: moving a card into the pointer must make it clickable at once,
+// and a pointer left over an area that just disappeared becomes click-through again.
+function probePointer(clientX, clientY) {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return
+  if (clientX < 0 && clientY < 0) return
+  lastPointer = { clientX, clientY }
+  if (clientX < 0 || clientY < 0 || clientX >= innerWidth || clientY >= innerHeight) { setPointerOver(false); return }
+  const hit = document.elementFromPoint(clientX, clientY)
+  setPointerOver(Boolean(hit && hit.closest(INTERACTIVE_SELECTOR)))
+}
+window.addEventListener('mousemove', event => probePointer(event.clientX, event.clientY), true)
+window.addEventListener('mouseleave', () => { if (!dragging) setPointerOver(false) })
+window.addEventListener('blur', () => { if (!dragging) setPointerOver(false) })
+document.documentElement.addEventListener('mouseleave', () => { if (!dragging) setPointerOver(false) })
 
 /**
  * Tell the main process whether the user is interacting with the pet (card open, pointer over it).
@@ -461,6 +504,7 @@ function applyTaskbarMode(mode) {
   taskbarMode = mode === 'taskbar' ? 'taskbar' : 'ground'
   document.body.classList.toggle('taskbar', taskbarMode === 'taskbar')
   requestLayout()
+  probePointer(lastPointer.clientX, lastPointer.clientY)
 }
 
 function setAppearanceOpen(open) {
@@ -547,6 +591,8 @@ pet.addEventListener('pointerdown', event => {
   hoverState = true
   reportIdle()
   drag = { x: event.screenX, y: event.screenY, moved: false, id: event.pointerId }
+  dragging = true
+  setPointerOver(true)
   try { pet.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
 })
 pet.addEventListener('pointermove', event => {
@@ -563,11 +609,14 @@ const endDrag = event => {
   if (!drag || (event && event.pointerId !== drag.id)) return
   const moved = drag.moved
   drag = null
+  dragging = false
   pet.classList.remove('drag')
   if (moved) {
     host?.dragEnd?.()
     pet.dataset.suppressClick = '1'
   }
+  if (event) probePointer(event.clientX, event.clientY)
+  else setPointerOver(false)
 }
 pet.addEventListener('pointerup', endDrag)
 pet.addEventListener('pointercancel', endDrag)
@@ -595,6 +644,8 @@ function applyState(next) {
   if (previewState && (state.status === 'busy' || previewState === stateKey())) clearPreview()
   render()
   if (cardOpen && !composerOpen && !appearanceOpen && wasBusy && state.status === 'busy') render()
+  // A card may have appeared under a resting pointer (task complete); let it take clicks now.
+  probePointer(lastPointer.clientX, lastPointer.clientY)
 }
 host?.onState?.(applyState)
 
@@ -635,6 +686,21 @@ host?.onWalkState?.(info => {
   if (!info) return
   pet.classList.toggle('walking', Boolean(info.walking))
   pet.classList.toggle('face-left', Number(info.direction) < 0)
+})
+/** Main tells us when the cursor is over the actual window (or left it), so click-through state
+ *  follows the real pointer even when only transparent padding was crossed. */
+host?.onPointer?.(info => {
+  if (!info) return
+  if (info.hover === false) { setPointerOver(false); return }
+  if (info.hover === true) {
+    const x = Number(info.clientX ?? -1), y = Number(info.clientY ?? -1)
+    const [width, height] = [innerWidth, innerHeight]
+    lastPointer = { clientX: x, clientY: y }
+    // elementFromPoint with coordinates outside the viewport returns null -> transparent.
+    const hit = (x >= 0 && y >= 0 && x < width && y < height) ? document.elementFromPoint(x, y) : null
+    const over = Boolean(hit && hit.closest(INTERACTIVE_SELECTOR))
+    if (over !== pointerOverInteractive) { pointerOverInteractive = over; pet.classList.toggle('hover', over) }
+  }
 })
 host?.onPreviewState?.(kind => {
   previewState = STATES.includes(kind) ? kind : ''

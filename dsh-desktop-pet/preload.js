@@ -15,6 +15,10 @@ contextBridge.exposeInMainWorld('petHost', {
   resetPosition: () => ipcRenderer.invoke('pet:resetPosition'),
   /** While a card is open the window must accept clicks; a bare pet can stay click-through. */
   setClickThrough: (through, options) => ipcRenderer.invoke('pet:setClickThrough', through, options),
+  /** Main saw the cursor enter/leave the window: { hover: true, clientX, clientY } or { hover: false }. */
+  onPointer: listener => listen('pet:pointer', listener),
+  /** Ask main to re-read the OS cursor after the layout under a resting pointer changed. */
+  probePointer: () => ipcRenderer.invoke('pet:pointer:probe'),
   quit: () => ipcRenderer.invoke('pet:quit'),
   openDsh: () => ipcRenderer.invoke('pet:openDsh'),
   /** Subscribe to session state pushed from the watcher / page bridge. */

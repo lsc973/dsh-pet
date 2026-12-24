@@ -290,6 +290,11 @@ function createWindow() {
   win.setAlwaysOnTop(true, 'screen-saver')
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
   win.on('closed', () => { win = null })
+  // Click-through by default; a main-process cursor poll wakes the renderer when the pointer is
+  // over the real pet/card. The renderer turns interaction on/off via elementFromPoint.
+  setPointerTracker(true)
+  if (!PREVIEW_MODE) startPointerPoll(win)
+  win.webContents.on('before-input-event', () => { pointerInWindow = true })
   // Adopt whatever position Electron settles on, so the saved spot always matches the real one.
   win.on('moved', () => {
     if (!win || win.isDestroyed()) return
@@ -301,15 +306,10 @@ function createWindow() {
       if (taskbarState.walking) taskbarState.x = wx
       else syncTaskbarMode()
     }
-    // A person may have moved the pet (or something else did). Pointing at it and grabbing it count as
-    // interaction: the automatic stroll waits for the next quiet spell instead of wandering off again.
-    if (idleWalk.enabled && !dragState.active && !taskbarState.walking) {
-      win.webContents.send('pet:idle-moved', { x: wx, y: wy })
-    }
-    // A person may have moved the pet (or something else did). Pointing at it and grabbing it count as
-    // interaction: the automatic stroll waits for the next quiet spell instead of wandering off again.
-    if (idleWalk.enabled && !dragState.active && !taskbarState.walking) {
-      win.webContents.send('pet:idle-moved', { x: wx, y: wy })
+    // A programmatic move (idle stroll back to the desktop) is not human interaction: it must not
+    // reset the idle clock, or the pet would leave the taskbar only to think it just got attention.
+    if (idleWalk.enabled && !dragState.active && !taskbarState.walking && !idleWalk.movingWindow) {
+      resetIdleClock()
     }
   })
   win.webContents.on('did-finish-load', () => {
@@ -338,8 +338,11 @@ function restoreTaskbarOnBoot(saved) {
     const x = Number.isFinite(saved.x) ? saved.x : metrics.range.max
     taskbarMode = true
     taskbarCardHeight = TASKBAR_PET
-    setWindowSize(TASKBAR_PET)
-    win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
+    idleWalk.movingWindow = true
+    try {
+      setWindowSize(TASKBAR_PET)
+      win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
+    } finally { idleWalk.movingWindow = false }
     pushTaskbarState()
     if (saved.walking === true) startWalking(-1)
   }
@@ -427,13 +430,16 @@ function applyTaskbarGeometry() {
 function enterTaskbarMode() {
   if (!win || win.isDestroyed()) return false
   stopWalking()
-  const metrics = desktopMetrics()
-  const [x] = win.getPosition()
-  taskbarMode = true
-  taskbarCardHeight = TASKBAR_PET
-  setWindowSize(TASKBAR_PET)
-  win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
-  saveSettings({ ...loadSettings(), x: win.getPosition()[0], y: win.getPosition()[1], taskbar: true })
+  idleWalk.movingWindow = true
+  try {
+    const metrics = desktopMetrics()
+    const [x] = win.getPosition()
+    taskbarMode = true
+    taskbarCardHeight = TASKBAR_PET
+    setWindowSize(TASKBAR_PET)
+    win.setPosition(Math.min(Math.max(x, metrics.range.min), metrics.range.max), metrics.lineDip - TASKBAR_PET)
+    saveSettings({ ...loadSettings(), x: win.getPosition()[0], y: win.getPosition()[1], taskbar: true })
+  } finally { idleWalk.movingWindow = false }
   // The page may be mid-load: push again once it is ready so the renderer flips to taskbar layout.
   if (!win.webContents.isLoading()) pushTaskbarState()
   else win.webContents.once('did-finish-load', () => pushTaskbarState())
@@ -449,8 +455,11 @@ function exitTaskbarMode() {
   if (win && !win.isDestroyed()) {
     const [x, y] = win.getPosition()
     const [, height] = win.getSize()
-    setWindowSize(WIN_H)
-    win.setPosition(x, y - (WIN_H - height))
+    idleWalk.movingWindow = true
+    try {
+      setWindowSize(WIN_H)
+      win.setPosition(x, y - (WIN_H - height))
+    } finally { idleWalk.movingWindow = false }
     saveSettings({ ...loadSettings(), x, y: y - (WIN_H - height), taskbar: false })
   }
   taskbarCardHeight = TASKBAR_PET
@@ -463,19 +472,22 @@ function exitTaskbarMode() {
  */
 function syncTaskbarMode() {
   if (!win || win.isDestroyed()) return
-  const metrics = desktopMetrics()
-  const onBar = isOnTaskbar(win, metrics)
-  if (onBar && !taskbarMode) {
-    taskbarMode = true
-    taskbarCardHeight = TASKBAR_PET
-    setWindowSize(TASKBAR_PET)
-    applyTaskbarGeometry()
-    pushTaskbarState()
-  } else if (!onBar && taskbarMode) {
-    exitTaskbarMode()
-  } else if (taskbarMode) {
-    applyTaskbarGeometry()
-  }
+  idleWalk.movingWindow = true
+  try {
+    const metrics = desktopMetrics()
+    const onBar = isOnTaskbar(win, metrics)
+    if (onBar && !taskbarMode) {
+      taskbarMode = true
+      taskbarCardHeight = TASKBAR_PET
+      setWindowSize(TASKBAR_PET)
+      applyTaskbarGeometry()
+      pushTaskbarState()
+    } else if (!onBar && taskbarMode) {
+      exitTaskbarMode()
+    } else if (taskbarMode) {
+      applyTaskbarGeometry()
+    }
+  } finally { idleWalk.movingWindow = false }
   // Any manual reposition is interaction: restart the idle clock so it does not walk off right away.
   resetIdleClock()
 }
@@ -540,6 +552,11 @@ function walkTick() {
   const dt = Math.min(0.12, (now - taskbarState.lastTick) / 1000)
   taskbarState.lastTick = now
   const metrics = desktopMetrics()
+  // Keep the feet on the bar line even during a rest or when the window was moved a few pixels;
+  // enlarging for a card must never leave the pet floating above the taskbar.
+  const onBarY = metrics.lineDip - (taskbarMode ? taskbarCardHeight : WIN_H)
+  const [beforeX, beforeY] = win.getPosition()
+  if (beforeY !== onBarY) win.setPosition(beforeX, onBarY)
   if (taskbarState.pauseUntil && now < taskbarState.pauseUntil) return
   if (taskbarState.pauseUntil && now >= taskbarState.pauseUntil) { taskbarState.pauseUntil = 0; taskbarState.nextPauseAt = now + 2500 + Math.random() * 4500; win.webContents.send('pet:walk-state', { walking: true, direction: taskbarState.direction, resting: false }) }
   if (now >= taskbarState.nextPauseAt) {
@@ -618,6 +635,8 @@ const idleWalk = {
   strollTimer: null,
   /** Wall ms when the current quiet spell began. */
   idleSince: Date.now(),
+  /** True while the engine itself resizes/repositions the window (not a human move). */
+  movingWindow: false,
   hover: false,
   cardOpen: false,
 }
@@ -673,10 +692,13 @@ function startIdleWalk() {
   if (!wasOnBar) {
     // Coming up from the desktop: land at the right end so the first stroll crosses the bar.
     const metrics = desktopMetrics()
-    taskbarMode = true
-    taskbarCardHeight = TASKBAR_PET
-    setWindowSize(TASKBAR_PET)
-    win.setPosition(metrics.range.max, metrics.lineDip - TASKBAR_PET)
+    idleWalk.movingWindow = true
+    try {
+      taskbarMode = true
+      taskbarCardHeight = TASKBAR_PET
+      setWindowSize(TASKBAR_PET)
+      win.setPosition(metrics.range.max, metrics.lineDip - TASKBAR_PET)
+    } finally { idleWalk.movingWindow = false }
     saveSettings({ ...loadSettings(), x: metrics.range.max, y: metrics.lineDip - TASKBAR_PET, taskbar: true })
   }
   startWalking(direction)
@@ -793,6 +815,8 @@ ipcMain.handle('pet:dragEnd', () => {
     exitTaskbarMode()
     ensureOnScreen()
   }
+  // A human just put the pet down: the quiet spell starts over from here.
+  resetIdleClock()
 })
 
 /** Put the pet on the taskbar at (or near) a given x, feet exactly on the bar. */
@@ -811,15 +835,80 @@ function snapToTaskbar(x) {
 }
 
 /**
- * While a card or the composer is open the window must accept clicks; a bare pet stays click-through.
- * `forward: true` would keep forwarding mouse moves to whatever is behind (so dragging still works
- * over a card-less pet), but it also lets a single click fall through to that window — with a card
- * open we want the click for ourselves.
+ * The window is a 252×320 stage, while the pet/card only cover part of it. At start-up (and after
+ * every card state change) we are click-through so transparent padding never swallows a desktop
+ * click. The renderer keeps the area over the pet/card and real buttons interactive.
+ *
+ * With `forward: true` Windows keeps delivering movement to the window while it is click-through.
+ * Pass those positions to the renderer, which turns interactivity on/off with elementFromPoint.
  */
+let pointerInWindow = false
+let pointerPollTimer = null
+const pointerPoll = { pointer: { x: -1, y: -1 }, misses: 0, lastSent: '' }
+function stopPointerPoll() {
+  if (pointerPollTimer) { clearInterval(pointerPollTimer); pointerPollTimer = null }
+}
+/**
+ * Polls the real cursor from main (~30 Hz): a click-through window does not reliably receive hover
+ * moves, so the renderer is told where the pointer is and decides, via elementFromPoint, whether it
+ * is over the pet/card. Cheap: one Win32 call per tick.
+ */
+function startPointerPoll(owner) {
+  stopPointerPoll()
+  const CursorPoint = () => (typeof screen.getCursorScreenPoint === 'function' ? screen.getCursorScreenPoint() : null)
+  pointerPollTimer = setInterval(() => {
+    if (!win || win.isDestroyed() || win !== owner) { stopPointerPoll(); return }
+    if (dragState.active) return // the renderer owns pointer capture while dragging
+    const pt = CursorPoint()
+    if (!pt) return
+    if (pt.x === pointerPoll.pointer.x && pt.y === pointerPoll.pointer.y) return
+    pointerPoll.pointer = { x: pt.x, y: pt.y }
+    const [wx, wy] = win.getPosition()
+    const clientX = pt.x - wx
+    const clientY = pt.y - wy
+    win.webContents.send('pet:pointer', { hover: true, clientX, clientY })
+  }, 33)
+  pointerPollTimer.unref?.()
+}
+function setPointerTracker(enabled) {
+  if (!win || win.isDestroyed()) return
+  // Preview/QA instances (own temp user-data-dir) are for screenshots and synthetic events: they
+  // must stay fully interactive at boot instead of following the user's real pointer position.
+  if (enabled && PREVIEW_MODE) {
+    win.setIgnoreMouseEvents(false)
+    return
+  }
+  win.setIgnoreMouseEvents(Boolean(enabled), { forward: true })
+}
+ipcMain.handle('pet:pointer', (event, info) => forwardPointerMotion(event, info))
+function forwardPointerMotion(event, info) {
+  if (!win || win.isDestroyed() || !info) return
+  const [wx, wy] = win.getPosition()
+  const clientX = Number(info.clientX)
+  const clientY = Number(info.clientY)
+  const [width, height] = win.getSize()
+  const inside = clientX >= 0 && clientY >= 0 && clientX < width && clientY < height
+  if (!inside && !pointerInWindow) return
+  pointerInWindow = inside
+  win.webContents.send('pet:pointer', inside ? { hover: true, clientX, clientY } : { hover: false })
+}
 ipcMain.handle('pet:setClickThrough', (_event, through, options) => {
   if (!win || win.isDestroyed()) return
   win.setIgnoreMouseEvents(Boolean(through), { forward: options?.forward !== false })
 })
+// Renderer re-probes the OS cursor after a card/state/layout change: the pointer may not have moved
+// since the last tick, yet the element under it (pet -> card, card closed) just appeared/vanished.
+function sendCurrentPointer() {
+  if (!win || win.isDestroyed()) return
+  if (!pointerPollTimer) return
+  if (dragState.active) return
+  const pt = screen.getCursorScreenPoint()
+  if (!pt) return
+  pointerPoll.pointer = { x: -1, y: -1 }
+  const [wx, wy] = win.getPosition()
+  win.webContents.send('pet:pointer', { hover: true, clientX: pt.x - wx, clientY: pt.y - wy })
+}
+ipcMain.handle('pet:pointer:probe', () => { sendCurrentPointer() })
 
 ipcMain.handle('pet:resetPosition', () => { resetPosition() })
 
